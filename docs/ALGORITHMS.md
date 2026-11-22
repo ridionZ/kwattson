@@ -241,14 +241,27 @@ the scheduler power limit; enabled-schedule read-back and telemetry checks still
 
 ## 8. Plan adoption and daily control
 
-Forecasting and optimisation continue every 15 minutes. Every candidate and its forecast are
-stored. The adopted plan is separate from the newest candidate: it changes at local midnight,
-after settings or manual overrides change, or when the remaining day's schedule changes by
-more than 30 minutes, battery/grid energy or a cutoff changes by at least 1 kWh, or modelled
-net energy cost changes by at least $0.50. These thresholds are configurable. Cost change is
-a comparison of forecast cash flows, not a measured saving. The adoption reason and comparison
-are stored in the decision summary. Background reviews keep the plan fresh only when a new
-candidate has a verified solution and fresh telemetry; failed/stale reviews pause control.
+The worker normally forecasts and solves hourly. EV events, policy changes and the local
+day boundary can trigger an earlier solve. Every 15 minutes it checks plan coverage, policy
+and verified battery telemetry against the latest trajectory. A failed check triggers a solve.
+The 35-minute control freshness guard still applies. A lightweight review can only renew a
+successful solve less than an hour old.
+
+Routine adoption replays both remaining schedules using the candidate load, solar, starting
+charge, tariff tiers and allowance use. It counts import cost, export credit, battery wear and
+terminal energy value. The default minimum expected improvement is $0.50. A higher export
+reserve, missing coverage, a new day or policy change can require replacement independently.
+These are estimates of device behaviour. The offline backtest also scores a simple schedule
+that charges during free windows and spreads energy above a 60% floor over premium export
+windows. The 60% floor applies only to this benchmark.
+
+Forecast corrections run in shadow mode by default. During cold start, observed household
+load in the same hour is pooled with two half-hours of prior weight from the generic shape.
+For the next three hours, same-day measured solar divided by the original pre-slot forecast
+scales weather-based PV estimates (factor 0.67–1.5, capped by inverter PV capacity). This
+requires two completed, well-covered, unclipped half-hours with a forecast above 0.2 kWh.
+Evaluation records both models on the same observations. The planning settings can switch
+which model supplies dispatch while continuing to score the other one.
 
 FoxESS defaults to one v3 schedule for the rest of the local day. Adjacent commands in the
 same mode and tariff band are combined; overnight reserve floors are retained. The full
@@ -257,12 +270,29 @@ An unchanged adopted plan does not refresh rolling windows. Materially changed p
 the remaining schedule; already-completed groups do not force a rewrite. Stop, stale data,
 faults, and unconfirmed schedules disable the scheduler. Other plugins retain short commands.
 
-History defaults to adopted decisions and six-hour forecast checkpoints, including a direct
-6 am checkpoint selection. All background runs remain available through a toggle. The first
-forecast saved in each local hour and every adopted forecast retain detail after 30 days,
-so morning baselines are not lost during thinning. Forecast accuracy still compares only
-predictions available at the relevant time, and an individual checkpoint shows its actual
-creation timestamp.
+History defaults to adopted decisions and six-hour checkpoints. Full detail follows the
+storage profile selected under Settings → Data & privacy.
+
+| Retained detail | Diagnostic (default) | Compact |
+|---|---:|---:|
+| All forecast points and candidate intervals | 3 days | 2 days |
+| Hourly forecast checkpoints | 14 days | 7 days |
+| Adopted forecasts and schedules | 60 days | 14 days |
+| Individual site, system and car readings | 90 days | 46 days |
+| Raw vendor payloads | Owner setting | One per device per half-hour for 7 days |
+| Compressed daily SQLite backups | 7 | 3 |
+
+Cleanup protects the active plan and latest candidate. Half-hour meter history and daily
+outcomes remain available for multi-year analysis. Compact mode also expires runs without
+command references after 180 days and drops full decision inputs on older retained runs.
+Older completed commands retain their identity, status and timestamps while detailed
+payloads and responses expire.
+Security audit and command history still grow. SQLite reuses freed pages. For immediate
+physical shrinkage, run `kwattson compact` offline against the data directory with the worker
+stopped. It applies the selected policy and runs SQLite VACUUM. Allow temporary disk space
+for the backup and database rewrite. Manual backups
+remain SQLite files. To restore a daily backup, decompress the gzip file into a stopped
+instance's data directory and use the matching master key.
 
 ## Known gaps / ideas
 EV home-power recovery uses the same ten-minute telemetry limit as its stale-data stop,

@@ -38,8 +38,8 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals
 
-LOAD_VERSION = 'profile-temperature-v5'
-SOLAR_VERSION = 'hourly-ratio-v3'
+LOAD_VERSION = 'profile-temperature-v6'
+SOLAR_VERSION = 'hourly-ratio-v4'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v5'
 WEATHER_PREFERRED_HOURS = 6
 WEATHER_MAX_HOURS = 24
@@ -337,6 +337,29 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
 
 
 # ----------------------------------------------------------------------- forecast
+def recent_solar_ratio(db, settings, now):
+    start = max(now - timedelta(hours=3), now.astimezone(settings.zone).replace(hour=0, minute=0, second=0, microsecond=0))
+    observed = select_intervals(db, stamp(start), stamp(now - timedelta(minutes=35) + timedelta(seconds=1)))
+    excluded = db.rows('SELECT start,end FROM exclusions WHERE end>=?', (stamp(start),))
+    actual = predicted = 0.0
+    samples = 0
+    for row in observed:
+        if row['coverage_s'] < 1500 or row['limited_s'] >= 60 or _in(excluded, row['ts']):
+            continue
+        point = db.one('SELECT p.solar_kwh, f.model FROM forecast_points p JOIN forecasts f ON f.id=p.forecast_id '
+                       'WHERE p.ts=? AND p.hours=0.5 AND f.created_at<=p.ts ORDER BY f.created_at DESC,f.id DESC LIMIT 1',
+                       (row['ts'],))
+        if point:
+            model = decode(point['model'])
+            origin = model.get('correction_trial', {}).get(row['ts'])
+            base = origin[1] if origin and model.get('corrections_applied') else point['solar_kwh']
+            if base > .2:
+                predicted += base
+                actual += row['solar_kwh']
+                samples += 1
+    return max(.67, min(1.5, actual / predicted)) if samples >= 2 else 1.0
+
+
 def build(db: Database, settings: Settings, now: datetime | None = None) -> tuple[int, list[dict], dict]:
     now = (now or utcnow()).replace(microsecond=0)
     zone = settings.zone
@@ -362,6 +385,9 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
         cursor = stop
     ev, planned_ev, ev_info = ev_plan(db, settings, now, slots, holidays, overrides)
 
+    solar_factor = recent_solar_ratio(db, settings, now)
+    trial = {}
+    apply = settings.forecast.apply_observed_corrections
     risk = settings.forecast.risk
     points = []
     for i, (at, hours) in enumerate(slots):
@@ -382,6 +408,20 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
                 centre = settings.forecast.holiday_base_load_kw
                 low, high = centre * 0.7, centre * 1.8
             load_basis = f'holiday "{holiday["name"]}"'
+        original_house = centre
+        adjusted_house = centre
+        if not holiday and samples == 0:
+            slots_this_hour = [str(local.hour * 2 + n) for n in (0, 1)]
+            counts = load_params['counts']['any']
+            count = sum(counts.get(k, 0) for k in slots_this_hour)
+            if count:
+                observed = sum(load_params['profiles']['any'].get(k, 0) * counts.get(k, 0) for k in slots_this_hour)
+                adjusted_house = (2 * centre + observed) / (2 + count)
+                if apply:
+                    centre = adjusted_house
+                    low, high = centre * .6, centre * 1.6
+                    load_basis = f'Cold start blended with {count} observed half-hours'
+        original_solar = adjusted_solar = 0.0
         by_system, solar_low, solar_high, solar_basis = {}, 0.0, 0.0, []
         for system in settings.active_systems():
             if system.pv_kwp <= 0:
@@ -396,9 +436,21 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
                 kw = system.pv_kwp * 0.45 * clear_sky_shape(local)
                 lo, hi = kw * 0.3, system.pv_kwp * 0.9 * clear_sky_shape(local)
                 solar_basis.append(f'{system.name}: no fresh weather; cautious clear-sky shape')
+            factor = solar_factor if (radiation is not None and at < now + timedelta(hours=3)
+                                      and local.date() == now.astimezone(zone).date()) else 1.0
+            adjusted = min(system.pv_limit_kw, kw * factor)
+            original_solar += kw * hours
+            adjusted_solar += adjusted * hours
+            if apply and factor != 1:
+                kw = adjusted
+                lo, hi = min(system.pv_limit_kw, lo * factor), min(system.pv_limit_kw, hi * factor)
+                solar_basis.append(f'recent output factor {factor:.2f}')
             by_system[system.id] = kw * hours
             solar_low += lo * hours
             solar_high += hi * hours
+        if hours == .5 and at < now + timedelta(hours=24) and (original_house != adjusted_house or original_solar != adjusted_solar):
+            trial[stamp(at)] = [round((original_house if apply else adjusted_house) * hours, 5),
+                                round(original_solar if apply else adjusted_solar, 5)]
         solar = sum(by_system.values())
         if risk == 'conservative' or cautious_weather:
             planned_house = centre + 0.5 * (high - centre)
@@ -419,7 +471,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
             temperature=temperature, radiation=radiation, load_basis=load_basis,
             solar_basis='; '.join(solar_basis) or 'no PV', samples=samples, holiday=holiday['name'] if holiday else None))
 
-    model = dict(version=VERSION, created_at=stamp(now), risk=risk, weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
+    model = dict(version=VERSION, created_at=stamp(now), risk=risk, corrections_applied=apply, recent_solar_factor=solar_factor, weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
                  weather_age_hours=None if weather_age is None else round(weather_age, 2),
                  load=dict((k, v) for k, v in load_params.items() if k not in ('profiles', 'counts', 'bands')),
                  solar={k: dict(samples=v['samples'], fallback=v['fallback']) for k, v in solar_params['systems'].items()},
@@ -427,7 +479,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
                  confidence='learning' if load_params['days'] < 14 else 'established',
                  note='p10/p90 are empirical ranges from recent history, not calibrated probabilities.')
     with db.connect() as c:
-        forecast_id = c.execute('INSERT INTO forecasts(created_at, version, model) VALUES(?,?,?)', (stamp(now), VERSION, encode(model))).lastrowid
+        forecast_id = c.execute('INSERT INTO forecasts(created_at, version, model) VALUES(?,?,?)', (stamp(now), VERSION, encode({**model, 'correction_trial': trial}))).lastrowid
         c.executemany('INSERT INTO forecast_points VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
             (forecast_id, p['ts'], p['lead_minutes'], p['hours'], p['house_kwh'], p['house_p10'], p['house_p90'], p['ev_kwh'],
              p['solar_kwh'], p['solar_p10'], p['solar_p90'], p['temperature'], p['radiation'], p['load_basis'],
@@ -490,11 +542,18 @@ def today_comparison(db: Database, settings: Settings, now: datetime) -> dict:
 
 def score_run(db: Database, forecast_id: int, now: datetime) -> dict:
     house, solar = [], []
+    run = db.one('SELECT model FROM forecasts WHERE id=?', (forecast_id,))
+    model = decode(run['model']) if run else {}
+    trial = model.get('correction_trial', {})
+    alternate_house, alternate_solar = [], []
     for p, _, a in _elapsed_slots(db, forecast_id, now):
         if not a:
             continue
         house.append(((a['load_kwh'] - a['ev_kwh']), p['house_kwh'], p['house_p10'], p['house_p90']))
+        alt = trial.get(p['ts'], [p['house_kwh'], p['solar_kwh']])
+        alternate_house.append(abs(alt[0] - house[-1][0]))
         if a['limited_s'] < 60:
+            alternate_solar.append(abs(alt[1] - a['solar_kwh']))
             solar.append((a['solar_kwh'], p['solar_kwh']))
     metrics = dict(samples=len(house), solar_samples=len(solar))
     if house:
@@ -506,6 +565,11 @@ def score_run(db: Database, forecast_id: int, now: datetime) -> dict:
         err = np.array([a - f for a, f in solar])
         metrics.update(solar_mae_kwh=float(np.abs(err).mean()), solar_bias_kwh=float(err.mean()),
                        solar_actual_kwh=float(sum(a for a, _ in solar)), solar_forecast_kwh=float(sum(f for _, f in solar)))
+    if 'correction_trial' in model and house:
+        metrics['alternate_model'] = 'original' if model.get('corrections_applied') else 'observed corrections'
+        metrics['alternate_house_mae_kwh'] = float(np.mean(alternate_house))
+        if alternate_solar:
+            metrics['alternate_solar_mae_kwh'] = float(np.mean(alternate_solar))
     return metrics
 
 

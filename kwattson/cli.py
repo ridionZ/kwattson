@@ -14,6 +14,7 @@ Commands
   plan                      build a forecast and plan now and print the summary
   backtest --days N         replay past days with perfect foresight: optimiser vs self-use per tariff
   export --days N --out F   write the agent-friendly JSONL export
+  compact                   apply configured retention and reclaim SQLite disk space offline
   backup --out F            consistent copy of the database (keep master.key with it!)
   stop-control              switch to monitor mode and release every controlled device
 """
@@ -254,6 +255,28 @@ def cmd_backup(args):
     print(f'Wrote {args.out}. Also copy {runtime.data_dir / "master.key"} — without it stored credentials cannot be read.')
 
 
+def cmd_compact(args):
+    import fcntl
+    from .retention import daily_backup, prune
+    runtime = Runtime(worker=False)
+    path = runtime.data_dir / 'kwattson.sqlite3'
+    if not path.is_file():
+        sys.exit('Database file is missing from the configured data directory.')
+    with (runtime.data_dir / 'worker.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit('Stop the worker before compacting the database.')
+        db = Database(path, demo=runtime.demo)
+        settings = db.settings()
+        now = utcnow()
+        daily_backup(db, runtime.data_dir / 'backups', now.date(), 3 if settings.storage_profile == 'compact' else 7)
+        counts = prune(db, settings, now)
+        with db.connect() as c:
+            c.execute('VACUUM')
+        print(json.dumps(dict(deleted_rows=counts, database_bytes=db.path.stat().st_size)))
+
+
 def cmd_stop_control(args):
     from .control import Controller
     from .devices import Devices
@@ -316,6 +339,7 @@ def main(argv=None):
     p = sub.add_parser('backup')
     p.add_argument('--out', required=True)
     p.set_defaults(func=cmd_backup)
+    sub.add_parser('compact').set_defaults(func=cmd_compact)
     sub.add_parser('stop-control').set_defaults(func=cmd_stop_control)
     args = parser.parse_args(argv)
     args.func(args)

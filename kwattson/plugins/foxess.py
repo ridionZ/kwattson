@@ -377,6 +377,8 @@ class FoxESSCloud(SystemPlugin):
                         result = back.get('result') or {}
                         verified = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
                         checks.append({'enabled': _same_number(result.get('enable'), 1), 'matched': verified})
+                        if not verified:
+                            checks[-1]['received_groups'] = _diagnostic_groups(result.get('groups'))
                         if verified:
                             break
                     except (TimeoutError, httpx.TransportError):
@@ -389,7 +391,12 @@ class FoxESSCloud(SystemPlugin):
         back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': await self.serial()})
         result = back.get('result') or {}
         groups, limit = self._schedule_groups(commands, result)
-        return CommandResult(True, _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone))), {'scheduler_power_limit_w': limit})
+        matched = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
+        detail = {'scheduler_power_limit_w': limit}
+        if not matched:
+            detail.update(expected_groups=groups, received_groups=_diagnostic_groups(result.get('groups')),
+                          enabled=_same_number(result.get('enable'), 1))
+        return CommandResult(True, matched, detail)
 
 
 def _scheduler_power_limit(result: dict | None, ac_kw: float) -> int:
@@ -436,38 +443,62 @@ def _same_group(sent: dict, got: dict) -> bool:
     return all(_same_number(extra.get(k), sent['extraParam'][k]) for k in required | (extra.keys() & sent['extraParam'].keys()))
 
 
+def _diagnostic_groups(groups):
+    """Allowlist scheduler values. Vendor responses may also contain device identifiers."""
+    if not isinstance(groups, list):
+        return None
+    keys = ('startHour', 'startMinute', 'endHour', 'endMinute', 'workMode', 'enable')
+    def scalar(value):
+        return value[:32] if isinstance(value, str) else value if isinstance(value, (int, float, bool)) else None
+    result = []
+    for group in groups[:32]:
+        if isinstance(group, dict):
+            extra = group.get('extraParam')
+            result.append({**{k: scalar(group[k]) for k in keys if k in group},
+                           'extraParam': {k: scalar(extra[k]) for k in ('fdPwr', 'fdSoc', 'minSocOnGrid', 'maxSoc')
+                                          if isinstance(extra, dict) and k in extra}})
+    return result
+
+
 def _same_schedule(sent, result, local_now=None):
     if not isinstance(result, dict) or not _same_number(result.get('enable'), 1):
         return False
-    groups = result.get('groups')
-    if not isinstance(groups, list):
+    # Compare the remaining timeline. Firmware may split, merge or drop elapsed
+    # groups. Every future minute must have the same mode, limits and coverage.
+    minute = local_now.hour * 60 + local_now.minute if local_now else 0
+    def timeline(groups):
+        if not isinstance(groups, list):
+            return None
+        slots = {}
+        for group in groups:
+            if not isinstance(group, dict):
+                return None
+            try:
+                parts = [_number(group.get(k)) for k in ('startHour', 'startMinute', 'endHour', 'endMinute')]
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if any(x is None or not 0 <= x < limit or int(x) != x for x, limit in zip(parts, (24, 60, 24, 60))):
+                return None
+            sh, sm, eh, em = map(int, parts)
+            start, end = sh * 60 + sm, eh * 60 + em
+            if end <= start:
+                return None
+            normalized = {**group, 'startHour': 0, 'startMinute': 0, 'endHour': 0, 'endMinute': 1}
+            for i in range(max(minute, start), end):
+                if i in slots:
+                    return None
+                slots[i] = normalized
+        return slots
+    left, right = timeline(sent), timeline(result.get('groups'))
+    if not left or right is None or left.keys() != right.keys():
         return False
-    if local_now is not None:
-        minute = local_now.hour * 60 + local_now.minute
-        def future(items):
-            out = []
-            for item in items:
-                if not isinstance(item, dict):
-                    return []
-                try:
-                    start = int(item['startHour']) * 60 + int(item['startMinute'])
-                    end = int(item['endHour']) * 60 + int(item['endMinute'])
-                except (KeyError, ValueError, TypeError):
-                    return []
-                if end <= minute:
-                    continue
-                start = max(start, minute)
-                out.append({**item, 'startHour': start // 60, 'startMinute': start % 60})
-            return out
-        sent, groups = future(sent), future(groups)
-    if not sent or len(groups) != len(sent):
-        return False
-    remaining = list(groups)
-    for group in sent:
-        match = next((i for i, got in enumerate(remaining) if _same_group(group, got)), None)
-        if match is None:
+    # Shared group dictionaries mean a long block needs only one field comparison.
+    previous = None
+    for i, expected in left.items():
+        pair = (id(expected), id(right[i]))
+        if pair != previous and not _same_group(expected, right[i]):
             return False
-        remaining.pop(match)
+        previous = pair
     return True
 
 

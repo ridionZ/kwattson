@@ -56,11 +56,40 @@ def _points(db: Database, settings: Settings, day, until_hour: int | None = None
     return points, first_soc, reconstructed
 
 
+def tariff_benchmark(settings, points, initial, terminal_value):
+    """Charge in free windows and spread surplus above 60% over the premium export window."""
+    points = optimizer.split_points(settings, points)
+    prices = optimizer.price_points(settings, points)
+    premium = max(p['sell'] for p in prices)
+    hours_left = [0.0] * len(points)
+    if premium > min(p['sell'] for p in prices):
+        for i in reversed(range(len(points))):
+            if prices[i]['sell'] == premium and points[i]['export_allowed']:
+                hours_left[i] = points[i]['hours'] + (hours_left[i + 1] if i + 1 < len(points) else 0)
+    def program(i, soc):
+        actions = {}
+        for s in settings.active_systems():
+            b = s.battery
+            if not b:
+                continue
+            if prices[i]['buy'] <= 0 and points[i]['charge_allowed']:
+                actions[s.id] = dict(mode='force_charge', target_soc=b.max_soc_pct, power_kw=b.charge_kw)
+            elif hours_left[i]:
+                floor = max(60, b.reserve_pct)
+                surplus = max(0, soc[s.id] - b.capacity_kwh * floor / 100)
+                if surplus:
+                    actions[s.id] = dict(mode='force_discharge', target_soc=floor,
+                                         power_kw=surplus * b.round_trip_efficiency ** .5 / hours_left[i])
+        return actions
+    flows = optimizer.self_use(settings, points, prices, initial, programs=program)
+    return sum(r['cost'] for r in flows) + optimizer.discharge_wear(settings, flows) - terminal_value * sum(flows[-1]['soc'].values())
+
+
 def run(db: Database, settings: Settings, days: int, tariff_ids: list[str] | None = None) -> dict:
     today = utcnow().astimezone(settings.zone).date()
     plans = [t for t in settings.tariffs if t.status != 'retired' and (not tariff_ids or t.id in tariff_ids)]
     results = {t.id: dict(name=t.name, days=0, self_use_aud=0.0, optimised_aud=0.0, supply_aud=0.0, clipped_self_use_kwh=0.0,
-                          clipped_optimised_kwh=0.0) for t in plans}
+                          clipped_optimised_kwh=0.0, saving_vs_tariff_schedule_aud=0.0) for t in plans}
     used_days, reconstructed = [], 0
     for back in range(days, 0, -1):
         day = today - timedelta(days=back)
@@ -84,6 +113,10 @@ def run(db: Database, settings: Settings, days: int, tariff_ids: list[str] | Non
             value = result['summary']['terminal_value_per_kwh']
             stored_gap = (ending['soc_pct'] - ending['baseline_soc_pct']) / 100 * trial.battery_kwh()
             r = results[tariff.id]
+            benchmark = tariff_benchmark(trial, points, initial, value)
+            planned = sum(p['cost'] for p in daily) + optimizer.discharge_wear(trial, daily)
+            planned -= value * ending['soc_pct'] / 100 * trial.battery_kwh()
+            r['saving_vs_tariff_schedule_aud'] += benchmark - planned
             r['days'] += 1
             r['self_use_aud'] += sum(p['baseline_cost'] for p in daily)
             r['optimised_aud'] += sum(p['cost'] for p in daily) - stored_gap * value
@@ -100,4 +133,5 @@ def run(db: Database, settings: Settings, days: int, tariff_ids: list[str] | Non
             r['per_day_saving_aud'] = round((r['self_use_aud'] - r['optimised_aud']) / r['days'], 2)
     return dict(days=used_days, reconstructed_intervals=reconstructed, tariffs=results,
                 caveats=['Perfect foresight: real forecasts are worse, so real savings will be lower.',
-                         'Energy-only (supply listed separately); stored energy at day end valued at the 20th-percentile import price.'])
+                         'Supply is listed separately. Ending energy uses the optimiser terminal valuation.',
+                         'Saving vs tariff schedule includes discharge wear on both strategies and a 60% benchmark export floor.'])

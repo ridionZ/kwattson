@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timedelta
 
+from . import optimizer, schedules
 from .config import Settings, stamp
 from .db import decode, encode
+from .tariffs import plan_at
 
 
 def latest(db):
@@ -32,6 +34,48 @@ def reviewed_at(db, decision):
     return decision.get('created_at') if decision else None
 
 
+def review_due(review, now):
+    return now - datetime.fromisoformat(review['reviewed_at']) >= timedelta(minutes=15)
+
+
+def check_current(db, settings, now):
+    """Renew control freshness only against a recent solve and verified device readings."""
+    active = db.meta('active_plan', {})
+    if (not active.get('valid') or not active.get('solved_at')
+            or now - datetime.fromisoformat(active['solved_at']) >= timedelta(hours=1)
+            or active.get('policy') != policy(db, settings, now)
+            or active.get('day') != now.astimezone(settings.zone).date().isoformat()):
+        return False
+    step = db.one('SELECT ts,hours FROM decision_intervals WHERE decision_id=? AND ts<=? ORDER BY ts DESC LIMIT 1',
+                  (active['decision_id'], stamp(now)))
+    if not step or datetime.fromisoformat(step['ts']) + timedelta(hours=step['hours']) <= now:
+        return False
+    limit = timedelta(seconds=max(600, settings.site.poll_seconds * 2))
+    for system in settings.active_systems():
+        if not system.battery or not system.controllable:
+            continue
+        live = db.latest_system(system.id)
+        if not live or not live['time_verified'] or live['fault'] or live['soc'] is None:
+            return False
+        if not timedelta(0) <= now - datetime.fromisoformat(live['ts']) <= limit:
+            return False
+        # Use the most recently solved trajectory at the reading time. A departed
+        # trajectory warrants a new solve even if the adopted schedule is still current.
+        row = db.one('SELECT systems FROM decision_intervals WHERE decision_id=? AND julianday(ts)+hours/24<=julianday(?) ORDER BY ts DESC LIMIT 1',
+                     (active['candidate_id'], live['ts']))
+        if row:
+            projection = decode(row['systems']).get(system.id, {})
+            expected = projection.get('soc_pct')
+            if expected is not None and abs(live['soc'] - expected) * system.battery.capacity_kwh / 100 > max(
+                    settings.forecast.plan_change_kwh, system.battery.capacity_kwh * .08):
+                return False
+    # Do not overwrite a concurrent invalidation or a newly adopted decision.
+    with db.connect() as c:
+        result = c.execute("UPDATE meta SET value=? WHERE key='active_plan' AND value=?",
+                           (encode({**active, 'reviewed_at': stamp(now)}), encode(active)))
+    return result.rowcount == 1
+
+
 def policy(db, settings, now):
     overrides = db.rows('SELECT id, kind, data, starts, expires FROM overrides WHERE cancelled_at IS NULL '
                         'AND starts<=? AND expires>? ORDER BY id', (stamp(now), stamp(now)))
@@ -44,7 +88,7 @@ def policy(db, settings, now):
                 'vehicle_id', 'charge_mode', 'target_pct', 'starting_soc', 'charge_windows',
                 'schedule_kw', 'auto_schedule', 'stop_at_limit', 'dispatch_policy',
                 'cancel_requested', 'state') if key in data}
-    relevant = dict(systems=[s.model_dump() for s in settings.systems],
+    relevant = dict(tariff_id=plan_at(settings.tariffs, now).id, site=settings.site.model_dump(), systems=[s.model_dump() for s in settings.systems],
                     vehicles=[v.model_dump() for v in settings.vehicles],
                     tariffs=[t.model_dump() for t in settings.tariffs], forecast=settings.forecast.model_dump(),
                     timezone=settings.site.timezone, overrides=overrides)
@@ -72,7 +116,7 @@ def compare(settings: Settings, old_rows, new_rows, now):
     end = (now.astimezone(settings.zone) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     old_stop = max((datetime.fromisoformat(r['ts']) + timedelta(hours=r['hours']) for r in old_rows), default=now)
     new_stop = max((datetime.fromisoformat(r['ts']) + timedelta(hours=r['hours']) for r in new_rows), default=now)
-    if old_stop < now + timedelta(minutes=35) and new_stop > old_stop:
+    if old_stop < now + timedelta(minutes=65) and new_stop > old_stop:
         return dict(significant=True, reason='Adopted plan is nearing its horizon', energy_kwh=None, cost_change_aud=None)
     end = min(end, old_stop, new_stop)
     if end <= now:
@@ -131,6 +175,60 @@ def compare(settings: Settings, old_rows, new_rows, now):
                 energy_kwh=round(energy, 3), cost_change_aud=round(cost, 3), timing_minutes=round(shift, 1))
 
 
+def economics(db, settings, previous, candidate, old_rows, new_rows, now):
+    """Replay both control programs with identical PV, load, rates and initial battery energy."""
+    inputs = decode(candidate['inputs'])
+    initial = inputs['initial_kwh']
+    systems = [s for s in settings.active_systems() if s.battery and (s.controllable or settings.mode == 'monitor')]
+    end = (now.astimezone(settings.zone) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = min(end, *(datetime.fromisoformat(rows[-1]['ts']) + timedelta(hours=rows[-1]['hours'])
+                     for rows in (old_rows, new_rows)))
+    stored = db.meta('control_schedules', {})
+    programs = []
+    for rows in (old_rows, new_rows):
+        program = {}
+        for system in systems:
+            record = stored.get(system.id, {})
+            if rows is old_rows and record.get('decision_id') == previous['id'] and record.get('commands'):
+                program[system.id] = schedules.decode_commands(record['commands'])
+            else:
+                soc = initial[system.id] * 100 / system.battery.capacity_kwh
+                program[system.id], _ = schedules.build(settings, system, rows, now, soc, merge=bool(record))
+        programs.append(program)
+    cuts = {t for program in programs for commands in program.values() for cmd in commands
+            for t in (cmd.start, cmd.end) if now < t < end}
+    points, actions = [], [[], []]
+    unsafe = False
+    for a, b, row in _segments(new_rows, now, end):
+        edges = [a, *sorted(t for t in cuts if a < t < b), b]
+        for start, stop in zip(edges, edges[1:]):
+            hours = (stop - start).total_seconds() / 3600
+            fraction = hours / row['hours']
+            pv = {sid: fraction * sum(d.get(k, 0) for k in ('pv_ac', 'pv_bat', 'curt'))
+                  for sid, d in row['systems'].items()}
+            points.append(dict(ts=stamp(start), hours=hours, load_kwh=fraction * row['load_kwh'], solar_by_system=pv))
+            for index, program in enumerate(programs):
+                step = {}
+                for system in systems:
+                    cmd = schedules.current(program[system.id], start)
+                    if cmd:
+                        step[system.id] = vars(cmd)
+                        floor = row['systems'][system.id].get('export_floor_pct')
+                        if index == 0 and cmd.mode == 'force_discharge' and (
+                                floor is None or (cmd.target_soc or 0) + .1 < floor):
+                            unsafe = True
+                actions[index].append(step)
+    prices = optimizer.price_points(settings, points)
+    allowance = {(u['day'], u['plan'], u['index']): u['used_kwh'] for u in candidate['summary'].get('allowance_used', [])}
+    def objective(program):
+        replay = optimizer.self_use(settings, points, prices, initial, programs=program, allowance=allowance)
+        cash = sum(r['cost'] for r in replay)
+        wear = optimizer.discharge_wear(settings, replay)
+        stored_value = sum(replay[-1]['soc'].values()) * candidate['summary']['terminal_value_per_kwh']
+        return cash + wear - stored_value
+    return objective(actions[0]) - objective(actions[1]), unsafe
+
+
 def consider(db, settings: Settings, previous, candidate, now):
     """Atomically publish a candidate or record that the current plan was reviewed."""
     signature = policy(db, settings, now)
@@ -139,12 +237,21 @@ def consider(db, settings: Settings, previous, candidate, now):
     day = now.astimezone(settings.zone).date().isoformat()
     if not previous or not active or active.get('day') != day or active.get('policy') != signature or previous.get('version') != candidate.get('version'):
         comparison = dict(significant=True, reason='New day, settings, override or first plan')
+    elif valid and (previous['summary'].get('solver') != 'HiGHS MILP' or not previous['summary'].get('telemetry_fresh')):
+        comparison = dict(significant=True, reason='Recovered a plan with fresh telemetry and a verified solution')
     else:
-        comparison = compare(settings, intervals(db, previous['id']), intervals(db, candidate['id']), now)
+        old_rows, new_rows = intervals(db, previous['id']), intervals(db, candidate['id'])
+        comparison = compare(settings, old_rows, new_rows, now)
+        if valid and comparison.get('timing_minutes') is not None:
+            gain, unsafe = economics(db, settings, previous, candidate, old_rows, new_rows, now)
+            adopt_economic = gain >= settings.forecast.plan_change_aud
+            comparison.update(expected_gain_aud=round(gain, 4), significant=unsafe or adopt_economic,
+                              reason=('Updated export reserve' if unsafe else 'Lower replayed schedule cost' if adopt_economic
+                                      else 'Expected saving below adoption threshold'))
     adopt = (valid and comparison['significant']) or previous is None
     summary = {**candidate['summary'], 'adopted': adopt, 'adoption': comparison}
     chosen = candidate if adopt else previous
-    record = dict(decision_id=chosen['id'], reviewed_at=stamp(now), candidate_id=candidate['id'],
+    record = dict(decision_id=chosen['id'], solved_at=stamp(now), reviewed_at=stamp(now), candidate_id=candidate['id'],
                   valid=valid, candidate_policy=signature, candidate_day=day,
                   policy=signature if adopt else active.get('policy'), day=day if adopt else active.get('day'))
     with db.connect() as c:

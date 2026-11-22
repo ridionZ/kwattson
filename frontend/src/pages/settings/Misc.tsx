@@ -419,6 +419,7 @@ function Planning() {
               slotProps={{ input: { endAdornment: <InputAdornment position="end" sx={{ mr: 2 }}><HelpTip label="forecast risk">Cautious plans for less solar and more use than expected, so the battery is rarely caught short. Optimistic plans for the opposite. Balanced uses the middle forecast.</HelpTip></InputAdornment> } }}>
               {['cautious', 'balanced', 'optimistic'].map((r) => <MenuItem key={r} value={r}>{r[0].toUpperCase() + r.slice(1)}</MenuItem>)}
             </TextField>
+            <FormControlLabel control={<Switch checked={!!v.apply_observed_corrections} onChange={(e) => set({ apply_observed_corrections: e.target.checked })} />} label="Use observed load and solar corrections in plans" />
             <NumField label="History used" unit="days" value={v.history_days} onChange={(x) => set({ history_days: x })} help="How many past days the home-use forecast learns from." />
             <NumField label="Recent days count more" unit="days" value={v.half_life_days} onChange={(x) => set({ half_life_days: x })} help="Half-life of the weighting: a day this old counts half as much as yesterday." />
             <NumField label="Plan ahead" unit="hours" value={v.horizon_hours} onChange={(x) => set({ horizon_hours: x })} help="How far ahead each plan looks. 48 hours lets it see tomorrow’s sun." />
@@ -444,12 +445,8 @@ function Planning() {
               help="Extra battery reserve for uncertain overnight use, above the minimum reserve and expected household demand through 6 am." />
             <NumField label="End-of-plan value" value={v.terminal_value_factor} onChange={(x) => set({ terminal_value_factor: x })} min={0} max={1.5}
               help="How much energy left in the battery at the end of the plan is worth, as a share of future prices. Lower lets the plan use the battery more freely; higher keeps more in reserve." />
-            <NumField label="Plan timing change" unit="min" value={v.plan_change_minutes ?? 30} onChange={(x) => set({ plan_change_minutes: x })} min={0} max={120}
-              help="Keep the adopted plan unless a schedule boundary moves by more than this. Safety changes and manual overrides apply immediately." />
-            <NumField label="Plan energy change" unit="kWh" value={v.plan_change_kwh ?? 1} onChange={(x) => set({ plan_change_kwh: x })} min={0.01} max={20}
-              help="Adopt a candidate when the remaining day's battery or grid energy changes by this amount." />
-            <NumField label="Plan cost change" unit="$" value={v.plan_change_aud ?? 0.5} onChange={(x) => set({ plan_change_aud: x })} min={0.01} max={20}
-              help="Adopt a candidate when the remaining day's modelled energy cost changes by this amount. Every background run is still saved." />
+            <NumField label="Minimum saving to replace a plan" unit="$" value={v.plan_change_aud ?? 0.5} onChange={(x) => set({ plan_change_aud: x })} min={0.01} max={20}
+              help="Both schedules are replayed on the latest forecast. Wear and energy left in the battery count toward the saving. A reserve or policy change can require a new plan immediately." />
           </Box>
           <FormFoot {...fc} />
         </Section>
@@ -583,7 +580,7 @@ function DataPrivacy() {
   const audit = useLoad<any[]>(() => get('/api/audit?limit=100'));
   const { session } = useApp();
   const [days, setDays] = useState(90);
-  const ret = useSaveForm((s) => s.raw_retention_days, (s, v) => { s.raw_retention_days = v; }, 'Retention saved.');
+  const ret = useSaveForm((s) => ({ raw_retention_days: s.raw_retention_days, storage_profile: s.storage_profile ?? 'diagnostic' }), (s, v) => { Object.assign(s, v); }, 'Retention saved.');
   return (
     <Stack spacing={2.5}>
       <Section title="Export">
@@ -600,8 +597,16 @@ function DataPrivacy() {
       <Section title="Retention">
         <Box component="form" onSubmit={ret.submit}>
           <Box sx={{ maxWidth: 320 }}>
-            <NumField label="Keep raw readings for" unit="days" value={ret.value} onChange={ret.setValue} min={7}
-              help="Minute-by-minute readings older than this are deleted. Half-hour summaries, plans and daily outcomes are kept so the models can keep learning." />
+            <TextField select fullWidth label="Storage profile" value={ret.value.storage_profile}
+              onChange={(e) => ret.setValue({ ...ret.value, storage_profile: e.target.value })} sx={{ mb: 2 }}
+              helperText={ret.value.storage_profile === 'compact'
+                ? 'All runs for 2 days, hourly forecasts for 7 days, adopted detail for 14 days and 3 daily backups. Older detail expires during daily cleanup.'
+                : 'All runs for 3 days, hourly forecasts for 14 days, adopted detail for 60 days and 7 daily backups.'}>
+              <MenuItem value="diagnostic">Diagnostic</MenuItem><MenuItem value="compact">Compact</MenuItem>
+            </TextField>
+            <NumField label="Keep raw device payloads for" unit="days" value={ret.value.raw_retention_days}
+              onChange={(x) => ret.setValue({ ...ret.value, raw_retention_days: x })} min={7} max={3650}
+              help="Compact mode samples one raw payload per device per half-hour and keeps it for 7 days. Both modes preserve half-hour meter history and daily outcomes." />
           </Box>
           <FormFoot {...ret} />
         </Box>

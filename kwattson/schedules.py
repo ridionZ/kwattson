@@ -5,7 +5,7 @@ from .config import stamp
 from .plugins.base import BatteryCommand
 
 
-def build(settings, system, rows, now, live_soc=None):
+def build(settings, system, rows, now, live_soc=None, *, merge=True):
     end = (now.astimezone(settings.zone) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     # Recurring schedulers express midnight as 23:59; leave that final minute to self-use.
     limit = end - timedelta(minutes=1)
@@ -26,7 +26,7 @@ def build(settings, system, rows, now, live_soc=None):
         command = BatteryCommand(action['mode'], start, stop, action.get('power_kw', 0), target,
                                  minimum, row.get('reason', '')[:200])
         price = (row['buy_rate'], row['sell_rate'])
-        if commands and commands[-1].mode == command.mode and commands[-1].end == start and price == last_price:
+        if merge and commands and commands[-1].mode == command.mode and commands[-1].end == start and price == last_price:
             previous = commands[-1]
             # Use the final cutoff for a continuous charge/discharge window. The
             # planner's overnight reserve remains a hard floor for the whole block.

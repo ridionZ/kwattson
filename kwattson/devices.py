@@ -160,6 +160,7 @@ class Devices:
         return total, estimated
 
     async def poll_vehicles(self, settings: Settings):
+        changed = False
         for spec in settings.active_vehicles():
             target = f'vehicle:{spec.id}'
             try:
@@ -167,10 +168,17 @@ class Devices:
                 if reading is not None:
                     if reading.soc is not None and not 0 <= reading.soc <= 100:
                         raise ValueError('vehicle state of charge out of range')
+                    previous = self.db.latest_vehicle(spec.id)
                     store_vehicle(self.db, spec.id, spec.plugin, reading)
+                    if previous is None or (stamp(reading.ts) > previous['ts'] and any(
+                            getattr(reading, key) is not None and getattr(reading, key) != previous[key]
+                            for key in ('charging', 'plugged_in', 'at_home'))):
+                        changed = True
                 self._mark(target, True)
             except Exception as error:
                 self._mark(target, False, _message(error))
+
+        return changed
 
     def vehicle_poll_seconds(self, settings: Settings) -> float:
         return min((getattr(self.vehicle(settings, v.id), 'poll_seconds', 300)

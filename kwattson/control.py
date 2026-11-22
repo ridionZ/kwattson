@@ -294,11 +294,16 @@ class Controller:
         if same:
             commands = schedules.decode_commands(record['commands'])
             if commands and now < commands[-1].end and now - datetime.fromisoformat(record['checked_at']) >= timedelta(minutes=5):
+                detail = {'error': 'No read-back result'}
                 try:
                     result = await device.verify_schedule(commands)
-                except Exception:
+                except Exception as error:
                     result = None
+                    detail = {'error': type(error).__name__}
                 if not result or not result.verified:
+                    failure = {'checked_at': stamp(now), **(result.detail if result else detail)}
+                    self.db.execute("UPDATE commands SET result=json_set(result,'$.verification_failure',json(?)) WHERE id=?",
+                                    (encode(failure), record['command_id']))
                     await self.pause(settings, system, f'{system.name}: daily schedule no longer confirmed.', now)
                     return {'status': 'unverified'}
                 record['checked_at'] = stamp(now)

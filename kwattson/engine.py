@@ -15,10 +15,11 @@ from .control import Controller
 from .db import Database, decode
 from .devices import Devices
 from .notifications import Notifications
+from .retention import daily_backup, prune
 from .security import Security
 
 log = logging.getLogger('kwattson')
-PLAN_SECONDS = 900
+PLAN_SECONDS = 3600
 TICK = 20
 
 
@@ -92,11 +93,12 @@ class Engine:
         if now >= self.next['poll']:
             self.next['poll'] = now + settings.site.poll_seconds
             first = self.db.latest_site() is None
-            await self.poll()
-            if first:
+            polled = await self.poll()
+            if first or any(kind == 'restored' for kind, _, _ in polled['transitions']):
                 self.request_plan()
         if now >= self.next['vehicles']:
-            await self.devices.poll_vehicles(settings)
+            if await self.devices.poll_vehicles(settings):
+                self.request_plan()
             self.next['vehicles'] = time.time() + self.devices.vehicle_poll_seconds(settings)
         async with self.ev_lock:
             await home_charging.monitor(self.db, self.db.settings(), self.devices, self.notifications, utcnow())
@@ -115,10 +117,15 @@ class Engine:
         if active_plan and (active_plan.get('candidate_policy', active_plan.get('policy')) != plans.policy(self.db, settings, utcnow())
                             or active_plan.get('candidate_day', active_plan.get('day')) != utcnow().astimezone(settings.zone).date().isoformat()):
             self.next['plan'] = 0
+        if active_plan.get('valid') and now < self.next['plan'] and plans.review_due(active_plan, utcnow()):
+            if not plans.check_current(self.db, settings, utcnow()):
+                self.request_plan()
         if now >= self.next['plan']:
             self.next['plan'] = now + PLAN_SECONDS
             try:
                 await self.replan()
+                if not self.db.meta('active_plan', {}).get('valid'):
+                    self.next['plan'] = now + 900
             except Exception as error:
                 plans.invalidate_review(self.db)
                 self.next['plan'] = time.time() + 60
@@ -148,26 +155,9 @@ class Engine:
             c.execute('DELETE FROM sessions WHERE expires<?', (stamp(now),))
 
     def daily(self, settings):
-        """Thin old plan detail: keep every forecast/decision for 30 days, then one per 3 hours."""
-        cutoff = stamp(utcnow() - timedelta(days=30))
-        with self.db.connect() as c:
-            old = [r['id'] for r in c.execute("SELECT id, created_at FROM forecasts WHERE created_at<? AND "
-                                               "json_extract(model, '$.checkpoint') IS NULL AND NOT EXISTS "
-                                               "(SELECT 1 FROM decisions d WHERE d.forecast_id=forecasts.id AND json_extract(d.summary, '$.adopted')=1) AND "
-                                               "(CAST(strftime('%H', created_at) AS INTEGER) % 3 != 0 OR CAST(strftime('%M', created_at) AS INTEGER) >= 15)",
-                                               (cutoff,))]
-            for i in range(0, len(old), 500):
-                chunk = old[i:i + 500]
-                marks = ','.join('?' * len(chunk))
-                c.execute(f'DELETE FROM forecast_points WHERE forecast_id IN ({marks})', chunk)
-                ids = [r[0] for r in c.execute(f'SELECT id FROM decisions WHERE forecast_id IN ({marks})', chunk)]
-                if ids:
-                    c.execute(f'DELETE FROM decision_intervals WHERE decision_id IN ({",".join("?" * len(ids))})', ids)
-        backups = self.runtime.data_dir / 'backups'
-        backups.mkdir(mode=0o700, exist_ok=True)
-        self.db.backup(backups / f'kwattson-{utcnow():%Y%m%d}.sqlite3')
-        for old_file in sorted(backups.glob('kwattson-*.sqlite3'))[:-14]:
-            old_file.unlink()
+        now = utcnow()
+        daily_backup(self.db, self.runtime.data_dir / 'backups', now.date(), 3 if settings.storage_profile == 'compact' else 7)
+        prune(self.db, settings, now)
 
     def advice(self):
         decision = self.latest_decision()

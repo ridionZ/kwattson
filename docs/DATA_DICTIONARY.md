@@ -27,7 +27,7 @@ quality suffix indicates that at least one metric used a device energy counter. 
 **daily_history** — imported daily totals (e.g. FoxESS monthly reports): JSON `data` with solar/import/
 export/house/charge/discharge kWh. No intraday detail.
 
-**raw_readings** — raw vendor payloads for audit, deleted after `raw_retention_days`. Not exported.
+**raw_readings** — raw vendor payloads for audit, retained according to the storage profile. Not exported.
 
 **pushed_readings** — latest payload pushed to `/api/ingest/...` per target.
 
@@ -55,19 +55,19 @@ vehicles, holidays, overrides, confidence, weather freshness).
 **forecast_points** — per forecast and interval: `lead_minutes`, `hours`, `house_kwh` (+`house_p10`,
 `house_p90`), `ev_kwh`, `solar_kwh` (+p10/p90), `temperature`, `radiation`, `load_basis`, `solar_basis`
 (text), `samples`, `solar_by_system` (JSON). `model.checkpoint` identifies the first forecast
-saved in each local hour. Checkpoints and adopted forecasts retain detail after 30 days;
-other historical detail is thinned to the existing three-hour sample.
+saved in each local hour. Point and interval detail follows the diagnostic or compact windows in ALGORITHMS.md.
+The model records an alternate forecast for changed half-hours in its first day.
 **evaluations** — `metrics` JSON: samples, house/solar MAE and bias (kWh per half-hour), totals,
-`band_coverage` (share of actuals inside p10–p90).
+`band_coverage` (share of actuals inside p10–p90), and alternate model MAEs when available.
 **model_params** — latest fitted parameters (`load`, `solar`), JSON.
 
 ## Decisions and control
 **decisions** — one per planner run: `version`, `forecast_id`, `mode`, `tariff_id`, `input_hash`
 (SHA-256 of inputs), `inputs` (JSON: settings, initial battery energy, overrides, allowance use),
 `summary` (JSON: solver status, plan vs baseline cash, modelled saving, curtailment, action, reason).
-Every candidate remains stored. `summary.adopted` identifies plans chosen for use;
+Recent candidates are retained for comparison. `summary.adopted` identifies plans chosen for use;
 `summary.adoption` records the reason, changed battery/grid energy, modelled cost change,
-and changed schedule minutes. `meta.active_plan` records the adopted decision ID, last
+changed schedule minutes and expected_gain_aud from replaying both schedules. `meta.active_plan` records the adopted decision ID, last
 candidate review time and ID, review validity, local day, and a hash of settings/overrides.
 The current plan can be older than its last successful background review.
 **decision_intervals** — per run and interval: `action`, `fox_mode`, `load_kwh`, `solar_kwh`,

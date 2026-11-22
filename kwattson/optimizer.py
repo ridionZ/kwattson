@@ -47,7 +47,7 @@ from .dispatch import overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.10'
+VERSION = 'milp-dc-coupled-v1.11'
 EPS = 1e-6
 
 
@@ -158,13 +158,14 @@ class Model:
 
 
 # ------------------------------------------------------------- baseline
-def self_use(settings: Settings, points, prices, initial: dict[str, float]) -> list[dict]:
-    """Simulate the inverter's normal self-use mode on the same forecast."""
+def self_use(settings: Settings, points, prices, initial: dict[str, float], *, programs=None, allowance=None) -> list[dict]:
+    """Replay measured/forecast flows, optionally under per-system battery commands."""
     systems = settings.active_systems()
     soc = dict(initial)
-    used: dict[tuple, float] = defaultdict(float)
+    used: dict[tuple, float] = defaultdict(float, allowance or {})
     out = []
-    for p, price in zip(points, prices):
+    for index, (p, price) in enumerate(zip(points, prices)):
+        actions = programs(index, soc) if callable(programs) else programs[index] if programs else {}
         h = p['hours']
         load = p['load_kwh']
         per = {}
@@ -177,11 +178,18 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float]) -> l
         for s in systems:
             d = per[s.id]
             surplus = d['pv'] - d['pv_ac']
+            action = actions.get(s.id, {})
+            if action.get('mode') == 'export_priority':
+                priority = min(surplus, max(0, s.ac_kw * h - d['pv_ac']), max(0, settings.site.export_kw * h - exp))
+                exp += priority
+                d['pv_ac'] += priority
+                surplus -= priority
             if s.battery:
                 b = s.battery
                 eta = math.sqrt(b.round_trip_efficiency)
                 room = max(0.0, (b.max_soc_pct / 100 * b.capacity_kwh - soc[s.id]) / eta)
-                d['pv_bat'] = min(surplus, b.charge_kw * h, room)
+                d['pv_bat'] = min(surplus, b.charge_kw * h, room,
+                                  max(0, s.ac_kw * h - d['pv_ac']) if s.coupling == 'ac' else surplus)
                 soc[s.id] += d['pv_bat'] * eta
                 surplus -= d['pv_bat']
             ac_room = s.ac_kw * h - d['pv_ac'] - (d['pv_bat'] if s.coupling == 'ac' else 0)
@@ -190,20 +198,50 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float]) -> l
             d['pv_ac'] += out_kwh
             d['curt'] = surplus - out_kwh
         for s in systems:
-            if not s.battery or load <= 0:
+            action = actions.get(s.id, {})
+            mode = action.get('mode', 'self_use')
+            if not s.battery or mode in ('hold', 'force_charge'):
                 continue
             b = s.battery
             eta = math.sqrt(b.round_trip_efficiency)
             d = per[s.id]
-            available = max(0.0, (soc[s.id] - b.reserve_pct / 100 * b.capacity_kwh) * eta)
-            d['dis'] = min(load, b.discharge_kw * h, available, max(0.0, s.ac_kw * h - d['pv_ac']))
+            floor = b.reserve_pct
+            if mode == 'force_discharge':
+                floor = max(floor, action.get('target_soc') or floor, action.get('min_soc') or floor)
+            available = max(0.0, (soc[s.id] - floor / 100 * b.capacity_kwh) * eta)
+            demand = load
+            if mode == 'force_discharge':
+                demand = min(action['power_kw'] * h, load + max(0, settings.site.export_kw * h - exp))
+            ac_room = s.ac_kw * h - d['pv_ac'] - (d['pv_bat'] if s.coupling == 'ac' else 0)
+            d['dis'] = min(demand, b.discharge_kw * h, available, max(0.0, ac_room)) if not d['pv_bat'] else 0
             soc[s.id] -= d['dis'] / eta
-            load -= d['dis']
-        imp = max(0.0, load)
+            exp += max(0, d['dis'] - load)
+            load = max(0, load - d['dis'])
+        imp = load
+        for s in systems:
+            action = actions.get(s.id, {})
+            if action.get('mode') != 'force_charge' or not s.battery:
+                continue
+            d, b = per[s.id], s.battery
+            eta = math.sqrt(b.round_trip_efficiency)
+            target = min(b.max_soc_pct, action.get('target_soc') or b.max_soc_pct)
+            charge = max(0, min((target / 100 * b.capacity_kwh - soc[s.id]) / eta,
+                                min(b.charge_kw, action['power_kw']) * h - d['pv_bat'], s.ac_kw * h,
+                                settings.site.grid_import_kw * h - imp + exp))
+            soc[s.id] += charge * eta
+            imp += charge
+        offset = min(imp, exp)
+        imp -= offset
+        exp -= offset
         cost = _tiered(price['imports'], imp, used) - _tiered(price['exports'], exp, used, export=True)
         out.append(dict(import_kwh=imp, export_kwh=exp, cost=cost, curtailed=sum(d['curt'] for d in per.values()),
                         soc=dict(soc), systems=per))
     return out
+
+
+def discharge_wear(settings, flows):
+    return sum(row['systems'][s.id]['dis'] * s.battery.wear_cents_per_kwh / 100
+               for s in settings.active_systems() if s.battery for row in flows)
 
 
 def _tiered(tiers, amount, used, export=False):

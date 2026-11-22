@@ -16,6 +16,7 @@ import os
 import sqlite3
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import Settings, stamp
@@ -234,7 +235,12 @@ class Database:
     def raw(self, source, payload, at=None):
         text = encode(payload)
         digest = hashlib.sha256((source + text).encode()).hexdigest()
-        self.execute('INSERT OR IGNORE INTO raw_readings(at, source, payload, digest) VALUES(?,?,?,?)', (at or stamp(), source, text, digest))
+        instant = datetime.fromisoformat(at or stamp())
+        slot = instant.replace(minute=instant.minute // 30 * 30, second=0, microsecond=0)
+        self.execute("INSERT OR IGNORE INTO raw_readings(at,source,payload,digest) SELECT ?,?,?,? "
+                     "WHERE (SELECT json_extract(data,'$.storage_profile') FROM settings WHERE id=1) IS NOT 'compact' "
+                     "OR NOT EXISTS (SELECT 1 FROM raw_readings WHERE source=? AND at>=? AND at<?)",
+                     (stamp(instant), source, text, digest, source, stamp(slot), stamp(slot + timedelta(minutes=30))))
 
     def latest_site(self):
         row = self.one('SELECT * FROM site_readings ORDER BY ts DESC LIMIT 1')

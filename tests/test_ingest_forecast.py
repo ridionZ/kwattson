@@ -209,8 +209,8 @@ def test_projected_today_prorates_remaining_plan_and_keeps_supply_once(settings)
         {'ts': stamp(now - timedelta(minutes=15)), 'hours': 0.5, 'cost': 0.4},
         {'ts': stamp(now + timedelta(minutes=15)), 'hours': 1, 'cost': -0.4},
     ]
-    assert projected_today(SimpleNamespace(rows=lambda *_: rows), settings, now, decision, {'net_aud': 1.35}) == 1.35
-    assert projected_today(SimpleNamespace(rows=lambda *_: rows[:1]), settings, now, decision, {'net_aud': 1.35}) is None
+    assert projected_today(SimpleNamespace(meta=lambda _, default: default, rows=lambda *_: rows), settings, now, decision, {'net_aud': 1.35}) == 1.35
+    assert projected_today(SimpleNamespace(meta=lambda _, default: default, rows=lambda *_: rows[:1]), settings, now, decision, {'net_aud': 1.35}) is None
 
 
 def test_energy_counters_win_and_split_across_half_hour_end(db, settings):

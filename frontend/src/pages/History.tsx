@@ -282,12 +282,13 @@ function Accuracy() {
         {!ev.length ? <Empty>No forecasts have been scored yet. Each forecast is checked once its day has passed.</Empty> : (
           <Box role="region" aria-label="Forecast errors" tabIndex={0} sx={{ overflow: 'auto', maxHeight: 420 }}>
             <Table size="small" stickyHeader>
-              <TableHead><TableRow><TableCell>Forecast made</TableCell><TableCell>House error (kWh)</TableCell><TableCell>Solar error (kWh)</TableCell><TableCell>Half-hours scored (house / solar)</TableCell></TableRow></TableHead>
+              <TableHead><TableRow><TableCell>Forecast made</TableCell><TableCell>House error (kWh)</TableCell><TableCell>Solar error (kWh)</TableCell><TableCell>Comparison model · house / solar error (kWh)</TableCell><TableCell>Half-hours scored (house / solar)</TableCell></TableRow></TableHead>
               <TableBody>{ev.slice().reverse().map((r) => (
                 <TableRow key={r.forecast_id}>
                   <TableCell>{f.dateTime(r.created_at)}</TableCell>
                   <TableCell>{f.n(r.house_mae_kwh, 2)}</TableCell>
                   <TableCell>{f.n(r.solar_mae_kwh, 2)}</TableCell>
+                  <TableCell>{r.alternate_model ? `${r.alternate_model} · ${f.n(r.alternate_house_mae_kwh, 2)} / ${f.n(r.alternate_solar_mae_kwh, 2)}` : '–'}</TableCell>
                   <TableCell>{r.samples ?? '–'} / {r.solar_samples ?? '–'}</TableCell>
                 </TableRow>
               ))}</TableBody>
@@ -325,7 +326,11 @@ function Decisions() {
           {!sel ? <Empty>Choose a decision to see every interval and its reason.</Empty> : detail.error ? <ErrorState message={detail.error} onRetry={detail.reload} /> : detail.data?.id !== sel ? <LoadingBlock /> : (
             <>
               <Typography variant="body2" sx={{ mb: 1.5 }}>{detail.data.summary?.reason}</Typography>
-              <Box role="region" aria-label="Decision intervals" tabIndex={0} sx={{ overflow: 'auto', maxHeight: 420 }}>
+              {detail.data.summary?.adoption && <Typography variant="body2" sx={{ mb: 1.5 }}>
+                {detail.data.summary.adopted ? 'Adopted' : 'Kept existing plan'} · {detail.data.summary.adoption.reason}
+                {detail.data.summary.adoption.expected_gain_aud != null && ` · Estimated saving ${f.money(detail.data.summary.adoption.expected_gain_aud)}`}
+              </Typography>}
+              {!detail.data.intervals.length ? <Empty>Interval detail has expired under the storage policy.</Empty> : <Box role="region" aria-label="Decision intervals" tabIndex={0} sx={{ overflow: 'auto', maxHeight: 420 }}>
                 <Table size="small" stickyHeader>
                   <TableHead><TableRow><TableCell>Time</TableCell><TableCell>Action</TableCell><TableCell>Battery</TableCell><TableCell>Why</TableCell></TableRow></TableHead>
                   <TableBody>{detail.data.intervals.map((r: any) => (
@@ -333,7 +338,7 @@ function Decisions() {
                       <TableCell>{f.pct(r.soc_pct)}</TableCell><TableCell sx={{ minWidth: 240 }}>{r.reason}</TableCell></TableRow>
                   ))}</TableBody>
                 </Table>
-              </Box>
+              </Box>}
             </>
           )}
         </Section>

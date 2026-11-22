@@ -143,7 +143,9 @@ def money_periods(db: Database, settings: Settings, now: datetime) -> dict:
 
 def projected_today(db: Database, settings: Settings, now: datetime, decision: dict | None, measured: dict | None) -> float | None:
     """Today's observed energy plus the saved plan for the rest of the local day."""
-    if decision is None or now - datetime.fromisoformat(decision['created_at']) > timedelta(minutes=35):
+    from .plans import reviewed_at
+    checked = reviewed_at(db, decision)
+    if not checked or now - datetime.fromisoformat(checked) > timedelta(minutes=35):
         return None
     local_start, local_end = day_bounds(settings, now.astimezone(settings.zone).date())
     if measured is None and now - local_start.astimezone(UTC) >= timedelta(minutes=30):

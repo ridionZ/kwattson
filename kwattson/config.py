@@ -150,9 +150,10 @@ class SiteSettings(Strict):
 
 
 class ForecastSettings(Strict):
-    plan_change_minutes: int = Field(30, ge=0, le=120, description='Adopt a new plan when a schedule boundary shifts by more than these minutes')
-    plan_change_kwh: float = Field(1, gt=0, le=20, description='Adopt a new plan when battery or grid energy changes by this many kWh')
-    plan_change_aud: float = Field(0.5, gt=0, le=20, description='Adopt a new plan when modelled energy cost changes by this many dollars')
+    apply_observed_corrections: bool = False
+    plan_change_minutes: int = Field(30, ge=0, le=120, description='Legacy schedule timing comparison threshold')
+    plan_change_kwh: float = Field(1, gt=0, le=20, description='Minimum battery trajectory deviation for an early review, in kWh')
+    plan_change_aud: float = Field(0.5, gt=0, le=20, description='Minimum replayed saving in dollars for routine plan replacement')
     risk: str = Field('balanced', pattern='^(conservative|balanced|optimistic)$')
     history_days: int = Field(84, ge=14, le=730)
     half_life_days: float = Field(28, ge=3, le=365)
@@ -199,6 +200,7 @@ class Settings(Strict):
     forecast: ForecastSettings = Field(default_factory=ForecastSettings)
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     tariffs: list[TariffPlan] = Field(default_factory=default_tariffs, min_length=1, max_length=30)
+    storage_profile: str = Field('diagnostic', pattern='^(diagnostic|compact)$')
     raw_retention_days: int = Field(180, ge=7, le=3650)
 
     @property
