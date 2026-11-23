@@ -42,6 +42,7 @@ import * as f from '../../lib/fmt';
 import { ConfirmDialog, Empty, Facts, HelpTip, PageHeader, Section, useToast } from '../../components/common';
 import { clone, useSettings } from './ctx';
 import { Num, SchemaField, slug } from './fields';
+import GridExportLimit from './GridExportLimit';
 import BatteryModeControls from '../../components/BatteryModeControls';
 
 const PLUGIN_ICON: Record<string, typeof CloudRounded> = { foxess: CloudRounded, homeassistant: HubRounded, push: CallReceivedRounded, simulator: ScienceRounded };
@@ -140,6 +141,7 @@ export default function Systems({ sub }: { sub?: string }) {
             </Card>
           );
         })}
+        <GridExportLimit />
         <ControlCard onEnable={() => setEnableOpen(true)} />
       </Stack>
       {wizard && <SystemWizard editId={wizard.edit} onClose={() => { setWizard(null); if (sub === 'add') window.location.hash = '#/settings/systems'; }} />}

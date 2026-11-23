@@ -142,6 +142,9 @@ partial, then half-hours). See the module docstring for the full constraint list
 - Per system: PV splits into AC output, battery (DC) and curtailment; AC output (PV + discharge)
   ≤ `ac_kw`; battery charge (PV + grid) ≤ `charge_kw`; binaries forbid simultaneous charge and
   discharge and simultaneous import and export.
+- The grid export limit in Solar & batteries (also in Home & tariff) caps net export across all
+  systems after household use. A 9.9 kW inverter with a 5 kW connection limit can supply
+  3 kW to the home and export 5 kW. A 30-minute interval can earn credit on at most 2.5 kWh.
 - Battery efficiency: one-way √(round-trip) on charge and discharge.
 - State of charge stays within [reserve, max]; if it starts below reserve, the floor is the starting
   level (no energy is invented).

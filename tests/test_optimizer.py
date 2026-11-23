@@ -213,3 +213,16 @@ def test_planned_ev_charge_increases_overnight_export_reserve(db, settings):
     assert extra == pytest.approx(6 / eta / BATTERY_KWH * 100)
     assert sum(r['export_kwh'] for r in planned['intervals']) < sum(r['export_kwh'] for r in plain['intervals'])
     assert any('planned EV charging' in r['reason'] for r in planned['intervals'] if r['action'] == 'force_discharge')
+
+
+def test_peak_window_export_is_capped_at_meter_after_local_load(db, settings):
+    s = solarmax(settings)
+    s.systems[0].ac_kw = 9.9
+    s.site.export_kw = 5.0
+    points = sunny_points(START, peak_kw=13)
+    result = run(db, s, points)
+    check_physics(s, result, points)
+    peak = [r for r in result['intervals'] if r['sell'] == .15]
+    assert max(r['export_kwh'] / r['hours'] for r in peak) == pytest.approx(5.0)
+    assert any((r['systems']['main']['pv_ac'] + r['discharge_kwh']) / r['hours'] > 5.1
+               for r in peak if r['export_kwh'] / r['hours'] > 4.99)

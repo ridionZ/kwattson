@@ -33,6 +33,7 @@ import { useLoad } from '../../lib/hooks';
 import { useApp } from '../../lib/app';
 import * as f from '../../lib/fmt';
 import { ConfirmDialog, CopyField, Empty, ErrorState, Facts, HelpTip, LoadingBlock, PageHeader, Section, useToast } from '../../components/common';
+import GridExportLimit from './GridExportLimit';
 import { slug } from './fields';
 import { clone, useSettings } from './ctx';
 
@@ -165,7 +166,10 @@ function WeatherCheck({ dirty }: { dirty: boolean }) {
 }
 
 function Home({ locationOnly }: { locationOnly: boolean }) {
-  const site = useSaveForm((s) => s.site, (s, v) => { s.site = v; }, 'Home settings saved. The plan is updating.');
+  const site = useSaveForm((s) => {
+    const { name, timezone, latitude, longitude, poll_seconds, grid_import_kw } = s.site;
+    return { name, timezone, latitude, longitude, poll_seconds, grid_import_kw };
+  }, (s, v) => { Object.assign(s.site, v); }, 'Home settings saved. The plan is updating.');
   const v = site.value;
   const set = (patch: any) => site.setValue({ ...v, ...patch });
   return (
@@ -179,19 +183,14 @@ function Home({ locationOnly }: { locationOnly: boolean }) {
               slotProps={{ input: { endAdornment: <InputAdornment position="end"><HelpTip label="time zone">An IANA name such as Australia/Brisbane or Australia/Sydney. Every time in kWattson is shown in this zone.</HelpTip></InputAdornment> } }} />
             <NumField label="Latitude" value={v.latitude} onChange={(x) => set({ latitude: x })} min={-90} max={90} help="Used for the weather and solar forecast. Two decimals (about 1 km) is plenty." />
             <NumField label="Longitude" value={v.longitude} onChange={(x) => set({ longitude: x })} min={-180} max={180} />
-            <NumField label="Export limit" unit="kW" value={v.export_kw} onChange={(x) => set({ export_kw: x })} help="The most your network lets you send to the grid. Check your connection agreement." />
             <NumField label="Power polling interval" unit="seconds" value={v.poll_seconds} onChange={(x) => set({ poll_seconds: x })} min={60} max={3600}
               help="How often kWattson asks for inverter readings. Some clouds publish more slowly or limit daily requests across devices." />
             <NumField label="Import limit" unit="kW" value={v.grid_import_kw} onChange={(x) => set({ grid_import_kw: x })} help="The most the house can draw from the grid at once." />
-            <Box sx={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center' }}>
-              <FormControlLabel control={<Switch checked={!!v.export_limit_confirmed} onChange={(e) => set({ export_limit_confirmed: e.target.checked })} />}
-                label="Export limit confirmed" />
-              <HelpTip label="export limit confirmed">Turn on once you’ve checked the limit with your network or installer. Automatic control won’t export from the battery until it’s confirmed.</HelpTip>
-            </Box>
           </Box>
           <FormFoot {...site} />
         </Box>
       </Section>
+      <GridExportLimit />
       <WeatherCheck dirty={site.dirty} />
       {!locationOnly && <Tariffs />}
     </Stack>
