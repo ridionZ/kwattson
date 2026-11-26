@@ -47,7 +47,7 @@ from .dispatch import overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.11'
+VERSION = 'milp-dc-coupled-v1.12'
 EPS = 1e-6
 
 
@@ -94,7 +94,7 @@ def allowance_used(db: Database, settings: Settings, now: datetime) -> dict[tupl
     rows = {r['ts']: r for r in select_intervals(db, stamp(local_midnight), stamp(now))}
     used: dict[tuple, float] = defaultdict(float)
     cursor = local_midnight
-    while cursor + timedelta(minutes=30) <= now:
+    while cursor < now:
         at = cursor
         plan = plan_at(settings.tariffs, at)
         local = at.astimezone(zone)
@@ -105,7 +105,8 @@ def allowance_used(db: Database, settings: Settings, now: datetime) -> dict[tupl
                 continue
             key = (local.date().isoformat(), plan.id, index)
             measured = (row['import_kwh'] if allowance.kind == 'import' else row['export_kwh']) if row else 0.0
-            missing_h = (1800 - (row['coverage_s'] if row else 0)) / 3600
+            elapsed_s = min(1800, (now - cursor).total_seconds())
+            missing_h = max(0, elapsed_s - (row['coverage_s'] if row else 0)) / 3600
             limit = settings.site.grid_import_kw if allowance.kind == 'import' else settings.site.export_kw
             used[key] += measured + max(0.0, missing_h) * limit
         cursor += timedelta(minutes=30)
@@ -324,7 +325,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
         y_import = m.var(lo=0, hi=1, integer=True)
         night = overnight[i]
         sale = None
-        if battery_capacity and price['buy'] > 0 and p['export_allowed'] and night is not None and not no_battery_export:
+        if battery_capacity and p['export_allowed'] and night is not None and not no_battery_export:
             sale = m.var(integer=True, hi=1)
         m.add({**{j: 1 for j in v['imp']}, y_import: -settings.site.grid_import_kw * h}, hi=0)
         m.add({**{j: 1 for j in v['exp']}, y_import: settings.site.export_kw * h}, hi=settings.site.export_kw * h)
@@ -431,8 +432,8 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
     end_base = sum(baseline[-1]['soc'].values()) if baseline else 0
     plan_cash = sum(r['cost'] for r in intervals)
     base_cash = sum(b['cost'] for b in baseline)
-    wear = sum(sum(d['dis'] for d in r['systems'].values()) for r in intervals) * \
-        (np.mean([s.battery.wear_cents_per_kwh for s in systems if s.battery]) / 100 if any(s.battery for s in systems) else 0)
+    wear = sum(r['systems'][s.id]['dis'] * s.battery.wear_cents_per_kwh / 100
+               for r in intervals for s in systems if s.battery)
     stored_value = terminal_value * (end_plan - end_base)
     first_day = [r for r in intervals if r['p']['lead_minutes'] < 24 * 60]
     # Credit (or charge) the difference in stored energy at the 24 h mark, as for the full horizon,
@@ -513,7 +514,7 @@ def label_actions(settings: Settings, intervals: list[dict]):
                 mode = 'force_charge'
             elif d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None:
                 mode = 'force_discharge'
-            elif r['price']['buy'] > 0 and r['exp'] > 0.1 * h and room > 0.5 and d['pv_bat'] < min(b.charge_kw * h, room) - 0.1 * h:
+            elif r['exp'] > 0.1 * h and room > 0.5 and d['pv_bat'] < min(b.charge_kw * h, room) - 0.1 * h:
                 mode = 'export_priority'
             elif d['dis'] < 0.02 * h and r['imp'] > 0.1 * h and d['soc_pct'] > b.reserve_pct + 1:
                 mode = 'hold'
@@ -565,7 +566,8 @@ def explain(settings: Settings, intervals: list[dict], i: int, action: str) -> s
         if clip > 0.2:
             return (f"Send solar to the grid first and let the battery take only what the inverter can't pass. "
                     f"Keeps room for about {clip:.1f} kWh of peak solar above the inverter's AC limit that a full battery would waste.")
-        return 'Send solar to the grid first; the battery can be filled more cheaply later in the plan.'
+        return (f"Export solar at {_cents(price['sell'])} instead of storing it now; "
+                'the optimiser accounts for replacement charging, export limits and battery wear across the forecast.')
     if action == 'hold':
         expensive = max(later, key=lambda x: x['price']['buy'], default=None)
         if expensive and expensive['price']['buy'] > price['buy']:

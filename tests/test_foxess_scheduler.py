@@ -214,3 +214,63 @@ def test_daily_schedule_ignores_completed_prefix_but_not_future_changes():
     assert foxess._same_schedule([sent], {'enable': 1, 'groups': [got]}, start + timedelta(hours=1))
     assert not foxess._same_schedule([sent], {'enable': 1, 'groups': [{**got, 'endHour': 15}]}, start + timedelta(hours=1))
     assert not foxess._same_schedule([sent], {'enable': 1, 'groups': [{**got, 'enable': 0}]}, start + timedelta(hours=1))
+
+
+@pytest.mark.parametrize('persistent', [False, True])
+def test_periodic_schedule_check_retries_stale_read_without_writes(monkeypatch, persistent):
+    from copy import deepcopy
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                      SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5), ac_kw=5))
+    start = utcnow().replace(hour=11, minute=0, second=0, microsecond=0)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return start.astimezone(tz)
+    monkeypatch.setattr(foxess, 'datetime', Clock)
+    command = BatteryCommand('force_charge', start, start + timedelta(hours=2), 4, 80)
+    group = fox._group(command)
+    group.pop('enable')
+    reads = []
+    async def request(path, payload, write=False):
+        assert not write
+        reads.append(path)
+        return {'result': {'enable': 0 if persistent or len(reads) == 1 else 1,
+                           'groups': [deepcopy(group)], 'maxGroupCount': 96}}
+    monkeypatch.setattr(fox, '_request', request)
+    monkeypatch.setattr(foxess, 'SCHEDULER_READ_PAUSE', 0)
+    result = asyncio.run(fox.verify_schedule([command]))
+    assert result.verified is not persistent
+    assert len(reads) == (5 if persistent else 2)
+    assert len(result.detail['read_back_checks']) == len(reads)
+    if persistent:
+        assert 'received_groups' in result.detail
+
+
+def test_daily_schedule_waits_beyond_five_stale_reads_without_rewriting(monkeypatch):
+    from copy import deepcopy
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                      SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5), ac_kw=5))
+    start = utcnow().replace(hour=11, minute=0, second=0, microsecond=0)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return start.astimezone(tz)
+    monkeypatch.setattr(foxess, 'datetime', Clock)
+    command = BatteryCommand('force_charge', start, start + timedelta(hours=2), 4, 80)
+    state = {'enable': 0, 'groups': [], 'maxGroupCount': 96}
+    writes, checks = [], []
+    async def request(path, payload, write=False):
+        if write:
+            writes.append(path)
+            if path.endswith('/scheduler/enable'):
+                state['groups'] = deepcopy(payload['groups'])
+            return {'errno': 0}
+        if writes:
+            checks.append(path)
+        return {'result': {**deepcopy(state), 'enable': int(len(checks) >= 7)}}
+    monkeypatch.setattr(fox, '_request', request)
+    monkeypatch.setattr(foxess, 'SCHEDULER_READ_PAUSE', 0)
+    result = asyncio.run(fox.apply_schedule([command]))
+    assert result.verified
+    assert len(checks) == 7
+    assert len(writes) == 2

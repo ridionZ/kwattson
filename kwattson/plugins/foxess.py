@@ -38,6 +38,7 @@ SCHEDULER_READ_ATTEMPTS = 5
 SCHEDULER_READ_PAUSE = 2
 SCHEDULER_READ_TIMEOUT = 15
 SCHEDULER_REQUEST_TIMEOUT = 3
+DAILY_SCHEDULER_READ_ATTEMPTS = 12
 MODES = {'self_use': 'SelfUse', 'hold': 'SelfUse', 'export_priority': 'Feedin',
          'force_charge': 'ForceCharge', 'force_discharge': 'ForceDischarge'}
 
@@ -368,9 +369,9 @@ class FoxESSCloud(SystemPlugin):
         verified = False
         try:
             async with asyncio.timeout(45):
-                for attempt in range(5):
+                for attempt in range(DAILY_SCHEDULER_READ_ATTEMPTS):
                     if attempt:
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(SCHEDULER_READ_PAUSE)
                     try:
                         async with asyncio.timeout(12):
                             back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': sn})
@@ -388,15 +389,35 @@ class FoxESSCloud(SystemPlugin):
         return CommandResult(True, verified, {'groups': groups, 'scheduler_power_limit_w': limit, 'read_back_checks': checks})
 
     async def verify_schedule(self, commands: list[BatteryCommand]) -> CommandResult:
-        back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': await self.serial()})
-        result = back.get('result') or {}
-        groups, limit = self._schedule_groups(commands, result)
-        matched = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
-        detail = {'scheduler_power_limit_w': limit}
-        if not matched:
-            detail.update(expected_groups=groups, received_groups=_diagnostic_groups(result.get('groups')),
-                          enabled=_same_number(result.get('enable'), 1))
-        return CommandResult(True, matched, detail)
+        # A single stale cloud response is not evidence that a previously verified
+        # inverter program changed. Retry reads only, within a short deadline;
+        # persistent mismatches still fail closed in the controller.
+        sn = await self.serial()
+        checks = []
+        detail = {}
+        try:
+            async with asyncio.timeout(SCHEDULER_READ_TIMEOUT):
+                for attempt in range(SCHEDULER_READ_ATTEMPTS):
+                    if attempt:
+                        await asyncio.sleep(SCHEDULER_READ_PAUSE)
+                    try:
+                        async with asyncio.timeout(SCHEDULER_REQUEST_TIMEOUT):
+                            back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': sn})
+                    except (TimeoutError, httpx.TransportError) as error:
+                        checks.append({'error': type(error).__name__})
+                        continue
+                    result = back.get('result') or {}
+                    groups, limit = self._schedule_groups(commands, result)
+                    matched = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
+                    checks.append({'enabled': _same_number(result.get('enable'), 1), 'matched': matched})
+                    detail = {'scheduler_power_limit_w': limit}
+                    if matched:
+                        return CommandResult(True, True, {**detail, 'read_back_checks': checks})
+                    detail.update(expected_groups=groups, received_groups=_diagnostic_groups(result.get('groups')),
+                                  enabled=_same_number(result.get('enable'), 1))
+        except TimeoutError:
+            pass
+        return CommandResult(True, False, {**detail, 'read_back_checks': checks})
 
 
 def _scheduler_power_limit(result: dict | None, ac_kw: float) -> int:

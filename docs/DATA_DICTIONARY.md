@@ -57,6 +57,12 @@ vehicles, holidays, overrides, confidence, weather freshness).
 (text), `samples`, `solar_by_system` (JSON). `model.checkpoint` identifies the first forecast
 saved in each local hour. Point and interval detail follows the diagnostic or compact windows in ALGORITHMS.md.
 The model records an alternate forecast for changed half-hours in its first day.
+`model.planning_inputs_version=1` and `model.planning_inputs[ts]` preserve the exact risk-adjusted
+`load_kwh` and explicitly planned `planned_ev_kwh` used by the optimiser. The stored `solar_by_system`
+already contains the risk-adjusted PV split, while `solar_kwh` is the centre estimate used for scoring.
+Use `forecast.planning_points(db, forecast_id)` to restore planner inputs. Older forecasts lack these
+two load fields and cannot be replayed exactly without additional evidence; do not silently substitute
+the centre load or infer deliberately planned EV demand from total EV demand.
 **evaluations** — `metrics` JSON: samples, house/solar MAE and bias (kWh per half-hour), totals,
 `band_coverage` (share of actuals inside p10–p90), and alternate model MAEs when available.
 **model_params** — latest fitted parameters (`load`, `solar`), JSON.

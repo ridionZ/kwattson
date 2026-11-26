@@ -154,9 +154,13 @@ partial, then half-hours). See the module docstring for the full constraint list
   Plan intervals split at tariff boundaries and at the configured buffer (5 minutes by default)
   inside a cheaper import or higher export window. The buffered edges restrict battery grid
   charging or battery export respectively. Billing rates, household use and passive solar
-  export still follow the actual tariff. A free or negative import price reserves that window
-  for charging and self-use. Battery export and the active solar feed-in-priority mode are
-  kept outside those windows, while surplus solar can still export naturally.
+  export still follow the actual tariff. Zero or negative import prices do not disable profitable
+  solar export priority or battery exports. The same objective chooses between charging and selling,
+  subject to wear, reserve, allowances and physical limits. Net import and export remain mutually
+  exclusive: a free-grid charge can fill the battery earlier so subsequent solar can earn feed-in
+  credit, but the model never assumes simultaneous buying and selling at the site meter.
+  Today's used allowance includes the current partially elapsed half-hour, with unknown elapsed
+  coverage conservatively valued at the connection limit.
 - Battery exports retain the normal reserve plus expected net house demand from the end of the
   export step to 06:00 local time, converted to stored energy using discharge efficiency.
   An extra margin uses half the gap between high and typical demand forecasts, capped at four
@@ -173,6 +177,13 @@ partial, then half-hours). See the module docstring for the full constraint list
   error) but never at the expense of real price differences.
 - The solution is checked against all bounds/constraints before use; otherwise the **self-use
   simulation** is stored as a fallback (and automatic control is blocked).
+
+Planner v1.12 removes the former import-price-sign restrictions on export dispatch, and accounts for
+wear per battery rather than using the mean wear price across differently sized systems. This is
+tariff-independent; no CovaU-specific charging time or feed-in price is embedded in the policy.
+Forecasts now retain the exact risk-adjusted load and planned EV inputs for offline replay (see
+DATA_DICTIONARY.md); forecasts made before this addition cannot be reproduced exactly from centre
+load columns alone.
 
 **Actions** (per system, per interval) derived from the solution:
 `force_charge` (grid charging), `force_discharge` (battery exporting), `export_priority`

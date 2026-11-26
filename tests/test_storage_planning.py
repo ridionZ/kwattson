@@ -8,8 +8,23 @@ from kwattson.config import stamp
 from kwattson.db import decode, encode
 from kwattson.plugins.foxess import _same_schedule
 from kwattson.retention import daily_backup, prune
+import pytest
 
 NOW = datetime(2026, 11, 22, 9, tzinfo=ZONE)
+
+
+def test_forecast_roundtrip_preserves_risk_adjusted_planner_inputs(db, settings):
+    settings.forecast.risk = 'optimistic'
+    settings.site.weather_enabled = False
+    fid, original, _ = forecast.build(db, settings, NOW)
+    restored = forecast.planning_points(db, fid)
+    assert any(p['load_kwh'] != p['house_kwh'] + p['ev_kwh'] for p in original)
+    for before, after in zip(original, restored):
+        for key in ('load_kwh', 'planned_ev_kwh', 'solar_by_system', 'house_kwh', 'ev_kwh', 'ts'):
+            assert after[key] == before[key]
+    old_id = db.execute('INSERT INTO forecasts(created_at,version,model) VALUES(?,?,?)', (stamp(NOW), 'old', '{}'))
+    with pytest.raises(ValueError, match='older forecast'):
+        forecast.planning_points(db, old_id)
 
 
 def test_timeline_accepts_split_readback_but_rejects_gaps_overlap_and_limits():

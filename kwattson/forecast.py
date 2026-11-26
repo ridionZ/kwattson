@@ -471,7 +471,13 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
             temperature=temperature, radiation=radiation, load_basis=load_basis,
             solar_basis='; '.join(solar_basis) or 'no PV', samples=samples, holiday=holiday['name'] if holiday else None))
 
-    model = dict(version=VERSION, created_at=stamp(now), risk=risk, corrections_applied=apply, recent_solar_factor=solar_factor, weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
+    # The scored centre forecast differs from the risk-adjusted load used by
+    # the planner. Preserve both, including deliberate EV demand, for exact
+    # offline decision replay without guessing old settings or schedules.
+    planning_inputs = {p['ts']: dict(load_kwh=p['load_kwh'], planned_ev_kwh=p['planned_ev_kwh']) for p in points}
+    model = dict(version=VERSION, created_at=stamp(now), risk=risk, planning_inputs_version=1,
+                 planning_inputs=planning_inputs,
+                 corrections_applied=apply, recent_solar_factor=solar_factor, weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
                  weather_age_hours=None if weather_age is None else round(weather_age, 2),
                  load=dict((k, v) for k, v in load_params.items() if k not in ('profiles', 'counts', 'bands')),
                  solar={k: dict(samples=v['samples'], fallback=v['fallback']) for k, v in solar_params['systems'].items()},
@@ -485,6 +491,19 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
              p['solar_kwh'], p['solar_p10'], p['solar_p90'], p['temperature'], p['radiation'], p['load_basis'],
              p['solar_basis'], p['samples'], encode(p['solar_by_system'])) for p in points])
     return forecast_id, points, model
+
+
+def planning_points(db: Database, forecast_id: int) -> list[dict]:
+    """Restore exact unsplit planner inputs; old runs cannot be reconstructed exactly."""
+    run = db.one('SELECT model FROM forecasts WHERE id=?', (forecast_id,))
+    model = decode(run['model']) if run else {}
+    if model.get('planning_inputs_version') != 1:
+        raise ValueError('This older forecast does not contain exact planner inputs')
+    points = db.rows('SELECT * FROM forecast_points WHERE forecast_id=? ORDER BY ts', (forecast_id,))
+    for p in points:
+        p['solar_by_system'] = decode(p['solar_by_system'])
+        p.update(model['planning_inputs'][p['ts']])
+    return points
 
 
 def _elapsed_slots(db: Database, forecast_id: int, now: datetime):

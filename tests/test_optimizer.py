@@ -67,8 +67,6 @@ def test_solarmax_premium_export_and_free_allowance(db, settings):
         free = sum(r['import_kwh'] for r in rows if local_day(r) == day and r['buy'] == 0)
         assert free <= 50 + 1e-4  # never models more free energy than the allowance
     assert any(r['action'] == 'force_charge' and r['buy'] == 0 for r in rows)
-    assert all(r['action'] not in ('force_discharge', 'export_priority') and
-               min(r['discharge_kwh'], r['export_kwh']) <= 1e-6 for r in rows if r['buy'] == 0)
     assert any(r['action'] == 'force_discharge' and r['sell'] == pytest.approx(0.15) for r in rows)
 
 
@@ -86,6 +84,56 @@ def test_allowance_already_used_today_is_respected(db, settings):
     today_free = sum(r['import_kwh'] for r in result['intervals']
                      if r['buy'] == 0 and datetime.fromisoformat(r['ts']).astimezone(ZONE).date().isoformat() == day)
     assert today_free <= 5 + 1e-4
+
+
+def test_free_period_solar_export_is_dispatched_as_export_priority(settings):
+    """A profitable flow must not silently become self-use just because buying is free."""
+    p = sunny_points(START)[0]
+    row = dict(p=p, price={'buy': 0, 'sell': .05}, exp=2, imp=0,
+               systems={'main': dict(pv_ac=2.5, pv_bat=0, grid_bat=0, dis=0, curt=0,
+                                     soc_kwh=20, soc_pct=50)},
+               base={'soc': {'main': 20}, 'curtailed': 0})
+    optimizer.label_actions(settings, [row])
+    assert row['commands']['main']['mode'] == 'export_priority'
+    assert '5.0c' in row['reason']
+
+
+def test_current_partial_free_window_counts_measured_usage_and_gaps(db, settings):
+    from kwattson.config import stamp
+    s = solarmax(settings)
+    at = START.replace(hour=11, minute=0)
+    # Ten minutes have elapsed; five are metered and five are unknown.
+    db.execute('INSERT INTO intervals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+               (stamp(at), 'site', 0, 0, 0, 2, 0, 0, 0, None, 0, 300, 'observed'))
+    used = optimizer.allowance_used(db, s, at + timedelta(minutes=10))
+    key = (at.date().isoformat(), 'covau-solarmax', 0)
+    assert used[key] == pytest.approx(2 + s.site.grid_import_kw * 5 / 60)
+
+
+@pytest.mark.parametrize('free_hour', [9, 11])
+def test_fill_from_free_grid_before_solar_export_opportunity(db, settings, free_hour):
+    from kwattson.tariffs import Period, TariffPlan
+    s = settings.model_copy(deep=True)
+    s.forecast.tariff_buffer_minutes = 0
+    s.systems[0].battery = BatterySpec(capacity_kwh=10, charge_kw=8, discharge_kw=8, reserve_pct=15)
+    s.tariffs = [TariffPlan(id='generic', name='Generic import/export spread', supply_daily=1,
+                          periods=[Period(name='free', start=f'{free_hour:02}:00', end=f'{free_hour + 3:02}:00',
+                                          import_rate=0, export_rate=.05),
+                                   Period(name='paid', start='00:00', end='24:00', import_rate=.4, export_rate=.05)])]
+    # An early cloud gives way to sun during the SAME free window. Filling from
+    # grid first leaves later solar available to sell, instead of storing it.
+    points = sunny_points(START, peak_kw=0)
+    for p in points:
+        hour = datetime.fromisoformat(p['ts']).astimezone(ZONE).hour
+        pv = 4 if free_hour + 1 <= hour < free_hour + 3 else 0
+        p.update(solar_kwh=pv / 2, solar_p10=pv / 2, solar_p90=pv / 2, solar_by_system={'main': pv / 2})
+    result = run(db, s, points, soc_pct=20)
+    rows = [r for r in result['intervals'] if datetime.fromisoformat(r['ts']).astimezone(ZONE).date() == START.date()]
+    early = [r for r in rows if datetime.fromisoformat(r['ts']).astimezone(ZONE).hour == free_hour]
+    sunny = [r for r in rows if free_hour + 1 <= datetime.fromisoformat(r['ts']).astimezone(ZONE).hour < free_hour + 3]
+    assert sum(r['grid_charge_kwh'] for r in early) > 1
+    assert sum(r['export_kwh'] for r in sunny) > 1
+    check_physics(s, result, points)
 
 
 def test_low_initial_soc_not_invented(db, settings):
