@@ -90,7 +90,8 @@ class VehicleCharge(Body):
 
 class SystemMode(Body):
     mode: Literal['automatic', 'self_use', 'hold', 'force_charge', 'force_discharge', 'export_priority']
-    minutes: int = Field(15, ge=5, le=30)
+    minutes: int = Field(30, ge=5, le=1440)
+    end_at: str | None = Field(None, max_length=48)
     power_kw: float | None = Field(None, gt=0, le=1000)
     target_pct: float | None = Field(None, ge=0, le=100)
 
@@ -1293,7 +1294,8 @@ async def system_mode(system_id: str, body: SystemMode, request: Request):
         if reasons:
             raise HTTPException(409, 'Battery mode unavailable: ' + '; '.join(reasons))
         try:
-            record = battery_manual.request(db, settings, system, utcnow(), mode=body.mode, minutes=body.minutes,
+            end_at = datetime.fromisoformat(local_time(body.end_at, settings)) if body.end_at else None
+            record = battery_manual.request(db, settings, system, utcnow(), mode=body.mode, minutes=body.minutes, end_at=end_at,
                                              power_kw=body.power_kw, target_pct=body.target_pct)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None

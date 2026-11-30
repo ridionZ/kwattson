@@ -1,4 +1,4 @@
-"""Short owner-selected battery modes, checked and dispatched by Controller."""
+"""Timed owner-selected battery modes, checked and dispatched by Controller."""
 from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -50,19 +50,20 @@ def export_floor(db, settings, system, now, until):
     return max(system.battery.reserve_pct, *floors)
 
 
-def request(db, settings, system, now, *, mode, minutes, power_kw=None, target_pct=None):
-    if not 5 <= minutes <= 30:
-        raise PluginError('Choose a temporary mode duration between 5 and 30 minutes')
+def request(db, settings, system, now, *, mode, minutes=30, end_at=None, power_kw=None, target_pct=None):
+    if end_at is None and not 5 <= minutes <= 1440:
+        raise PluginError('Choose a temporary mode duration between 5 minutes and 24 hours')
     if not system.enabled or not system.controllable or not system.battery:
         raise PluginError('Choose an enabled, commissioned battery system')
     plugin = registry.get(system.plugin, 'system')
     if mode not in plugin.supported_modes:
         raise PluginError('This inverter does not support the selected mode')
-    local = now.astimezone(settings.zone)
-    midnight = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    end = min(now + timedelta(minutes=minutes), midnight - timedelta(minutes=1)).replace(second=0, microsecond=0)
-    if end <= now:
-        raise PluginError('Wait until the new local day before selecting a temporary mode')
+    end = end_at if end_at is not None else now + timedelta(minutes=minutes)
+    if end.tzinfo is None:
+        raise PluginError('The stop time must include its time zone')
+    end = end.replace(second=0, microsecond=0)
+    if not now < end <= now + timedelta(hours=24):
+        raise PluginError('Choose a future stop time within the next 24 hours')
     spec = system.battery
     maximum = min(system.ac_kw, spec.charge_kw if mode == 'force_charge' else spec.discharge_kw)
     if mode in ('force_charge', 'force_discharge'):

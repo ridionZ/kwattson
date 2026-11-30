@@ -62,17 +62,21 @@ Missing weather uses a conservative fallback forecast.
 ## Temporary mode buttons
 
 Overview and Solar & batteries offer self-use, pause discharge, grid charging, battery export and
-solar-export-priority modes when the plugin supports them. Choose 5–30 minutes; configured
+solar-export-priority modes when the plugin supports them. Choose 30 minutes, one hour or two hours
+to set an editable **Until** time. Adjust by one hour or snap to five-minute boundaries, or type a
+time directly. A time already passed means tomorrow, with a maximum duration of 24 hours. Configured
 inverter, battery and site export limits cap power. Grid charging shows the current import price
 before confirmation. Export retains the highest forecast home/car reserve throughout the override,
 even if a lower cutoff is entered. An increased protected reserve can end manual export early.
 
 The same commissioning, telemetry, fault, tariff and verified-plan guards apply. These requests do
-not enable automatic mode or change commissioning settings. The confirmed short mode is overlaid
+not enable automatic mode or change commissioning settings. The confirmed temporary mode is overlaid
 on the adopted daily program, preserving later steps, and checked periodically. The latest automatic
 plan resumes at expiry. In monitor mode, expiry releases the inverter to its own default. Stop
 automatic control also cancels temporary modes. FoxESS recurring-schedule risks described above
 also apply to the overlaid program; keep the controller online.
+An override spanning midnight is installed as separate local-day programs. Devices without native
+daily scheduling receive bounded short commands while the controller remains online.
 
 The automatic forecast remains a reference during a temporary mode. Actual readings and command
 results remain stored. Overview identifies the temporary mode and does not present automatic-plan

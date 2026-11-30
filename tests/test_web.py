@@ -236,6 +236,8 @@ def test_vehicle_controls_require_plugged_start_and_confirm_new_physical_state(t
 
 
 def test_timed_battery_modes_use_commissioned_controller(tmp_path, monkeypatch, settings):
+    from datetime import timedelta
+    from kwattson.config import stamp, utcnow
     from test_device_controls import ready_controller
     # Match settings loaded from storage, including validated numeric defaults.
     settings = type(settings).model_validate(settings.model_dump())
@@ -257,6 +259,12 @@ def test_timed_battery_modes_use_commissioned_controller(tmp_path, monkeypatch, 
     response = client.post('/api/systems/main/mode', json={'mode': 'automatic'}, headers=headers)
     assert response.status_code == 200, response.text
     assert not app.state.db.meta('battery_manual')
+    end = utcnow() + timedelta(hours=2)
+    response = client.post('/api/systems/main/mode', json={'mode': 'hold', 'end_at': end.isoformat()}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()['manual_mode']['end'] == stamp(end.replace(second=0, microsecond=0))
+    rejected = client.post('/api/systems/main/mode', json={'mode': 'hold', 'end_at': (utcnow() - timedelta(hours=1)).isoformat()}, headers=headers)
+    assert rejected.status_code == 422
 
 
 def test_climate_api_preserves_charge_plan_and_verifies_new_status(tmp_path, monkeypatch):

@@ -44,6 +44,26 @@ def test_templates_are_restricted():
     for bad in ('{0}', '{reason.__class__}', '{reason!r}', '{soc:>10}'):
         with pytest.raises(ValueError):
             check_template(bad)
+
+
+def test_retries_share_one_alert_until_control_is_healthy(db, security, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from kwattson.plugins.base import CommandResult
+    settings = make_test_site()
+    notifications = Notifications(db, security)
+    db.execute("UPDATE notification_rules SET data=json_set(data,'$.cooldown_minutes',0) WHERE event='command_failed'")
+    device = SimpleNamespace(release=AsyncMock(return_value=CommandResult(True, True)))
+    controller = Controller(db, SimpleNamespace(system=lambda *_: device), notifications,
+                            Runtime(data_dir=tmp_path, worker=False))
+    now = datetime(2026, 12, 1, 12, tzinfo=ZONE)
+    async def run():
+        await controller.pause(settings, settings.systems[0], 'Synthetic read-back failure', now)
+        first = db.meta('control_incident')['id']
+        await controller.pause(settings, settings.systems[0], 'Synthetic read-back failure', now + timedelta(minutes=40))
+        assert db.meta('control_incident')['id'] == first
+        assert db.one("SELECT COUNT(*) AS n FROM notifications WHERE event='command_failed'")['n'] == 1
+    asyncio.run(run())
     assert render('{missing} ok', {}) == ' ok'
 
 

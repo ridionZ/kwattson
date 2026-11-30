@@ -12,6 +12,7 @@ stop/failure; recurring schedules can repeat if the controller is offline.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -25,6 +26,8 @@ from .tariffs import pending_plans
 COMMAND_MINUTES = 20
 RELEASE_RETRY = timedelta(seconds=30)
 CONTROL_RETRY = timedelta(minutes=1)
+READ_BACK_GRACE = timedelta(minutes=10)
+SCHEDULE_FORMAT = 2
 
 
 def commissioning_hash(settings: Settings) -> str:
@@ -124,6 +127,9 @@ class Controller:
     async def pause(self, settings: Settings, system, why: str, now: datetime):
         retry = now + CONTROL_RETRY
         self.db.set_meta('control_recovery', {'retry_at': stamp(retry), 'reason': why})
+        incident = self.db.meta('control_incident') or {'id': uuid4().hex, 'started_at': stamp(now)}
+        incident.update(last_failure_at=stamp(now), reason=why, healthy_since=None)
+        self.db.set_meta('control_incident', incident)
         active = self.db.meta('control_active', {})
         problems = []
         for target in settings.systems:
@@ -135,7 +141,7 @@ class Controller:
         if problems:
             message += ' Release still needs confirmation: ' + ', '.join(problems) + '.'
         self.db.audit('control_paused', {'why': why, 'retry_at': stamp(retry), 'release_problems': problems})
-        self.notifications.emit('command_failed', {'reason': message})
+        self.notifications.emit('command_failed', {'reason': message}, key='control-incident:' + incident['id'])
 
     def current_commands(self, decision_id: int, now: datetime) -> tuple[dict, dict] | None:
         row = self.db.one('SELECT * FROM decision_intervals WHERE decision_id=? AND ts<=? ORDER BY ts DESC LIMIT 1', (decision_id, stamp(now)))
@@ -157,6 +163,9 @@ class Controller:
         reasons = self.guards(checked_settings, now) + self.recovery_reasons(now, retry_now=retry_now)
         active = self.db.meta('control_active', {})
         if reasons:
+            incident = self.db.meta('control_incident')
+            if incident and incident.get('healthy_since'):
+                self.db.set_meta('control_incident', {**incident, 'healthy_since': None})
             pending = self.db.meta('control_release_pending', {})
             for system in settings.systems:
                 if system.id in active and system.id not in pending:
@@ -201,6 +210,14 @@ class Controller:
         deferred = any(r['status'] in ('duplicate suppressed', 'skipped at end of plan interval') for r in results.values())
         if not reasons and not deferred and self.db.meta('control_recovery'):
             self.db.set_meta('control_recovery', None)
+        incident = self.db.meta('control_incident')
+        if incident:
+            healthy = not reasons and not deferred and results and all(r['status'] != 'confirmation pending' for r in results.values())
+            since = incident.get('healthy_since') if healthy else None
+            if since and now - datetime.fromisoformat(since) >= timedelta(minutes=30):
+                self.db.set_meta('control_incident', None)
+            else:
+                self.db.set_meta('control_incident', {**incident, 'healthy_since': since or stamp(now) if healthy else None})
         return {'executed': not reasons and not deferred, 'results': results, 'reasons': reasons}
 
     async def send_manual(self, settings, system, device, decision, record, now):
@@ -231,16 +248,22 @@ class Controller:
                     return {'status': 'unverified'}
                 record.update(target_soc=floor, min_soc=floor)
                 record.pop('command_id', None)
-        if record.get('command_id') and current.get('command_id') == record['command_id']:
+        program_until = datetime.fromisoformat(record.get('program_expires', record['end']))
+        refresh_at = program_until if record.get('program') else program_until - timedelta(minutes=8)
+        format_current = not record.get('program') or record.get('program_version') == SCHEDULE_FORMAT
+        if record.get('command_id') and current.get('command_id') == record['command_id'] and now < refresh_at and format_current:
             if record.get('program') and now - datetime.fromisoformat(record['checked_at']) >= timedelta(minutes=5):
                 try:
                     verified = await device.verify_schedule(schedules.decode_commands(record['program']))
                 except Exception:
                     verified = None
                 if not verified or not verified.verified:
+                    if self.read_back_pending(verified, record, now):
+                        return {'status': 'confirmation pending', 'command_id': record['command_id']}
                     await self.pause(settings, system, f'{system.name}: temporary mode no longer confirmed.', now)
                     return {'status': 'unverified'}
                 record['checked_at'] = stamp(now)
+                record['verified_at'] = stamp(now)
                 records = self.db.meta(battery_manual.KEY, {})
                 records[system.id] = record
                 self.db.set_meta(battery_manual.KEY, records)
@@ -250,9 +273,17 @@ class Controller:
         commands = None
         if getattr(device, 'supports_battery_schedule', False):
             live = self.db.latest_system(system.id)
-            base, _ = schedules.build(settings, system, plans.intervals(self.db, decision['id']), now, live['soc'] if live else None)
+            base, expiry = schedules.build(settings, system, plans.intervals(self.db, decision['id']), now, live['soc'] if live else None)
+            command = replace(command, start=max(command.start, now.replace(second=0, microsecond=0)),
+                              end=min(command.end, expiry - timedelta(minutes=1)))
+            if command.end <= command.start:
+                return {'status': 'day ending; no schedule needed'}
             commands = battery_manual.overlay(base, command)
             payload['commands'] = schedules.encode_commands(commands)
+        else:
+            command = replace(command, start=max(command.start, now.replace(second=0, microsecond=0)),
+                              end=min(command.end, now + timedelta(minutes=COMMAND_MINUTES)))
+            expiry = command.end
         command_id = self.db.execute('INSERT INTO commands(created_at,decision_id,action,payload,status,result,idempotency_key) VALUES(?,?,?,?,?,?,?)',
                     (stamp(now), decision['id'], 'manual_' + record['mode'], encode(payload), 'sending', '{}', f'manual:{system.id}:{uuid4().hex}'))
         self.expect_release(system.id, 'Checking a temporary owner-selected mode', now)
@@ -273,6 +304,9 @@ class Controller:
             return {'status': status}
         record['command_id'] = command_id
         record['checked_at'] = stamp(now)
+        record['verified_at'] = stamp(now)
+        record['program_expires'] = stamp(expiry)
+        record['program_version'] = SCHEDULE_FORMAT
         if commands is not None:
             record['program'] = schedules.encode_commands(commands)
         records = self.db.meta(battery_manual.KEY, {})
@@ -287,10 +321,18 @@ class Controller:
         self.release_confirmed(system.id)
         return {'status': status, 'command_id': command_id}
 
+    @staticmethod
+    def read_back_pending(result, record, now):
+        """A brief read outage does not invalidate an already verified day program."""
+        last = record.get('verified_at', record.get('checked_at'))
+        return bool(result and result.detail.get('read_back_unavailable') and last
+                    and timedelta(0) <= now - datetime.fromisoformat(last) < READ_BACK_GRACE)
+
     async def send_schedule(self, settings, system, device, decision, now):
         stored = self.db.meta('control_schedules', {})
         record = stored.get(system.id)
-        same = record and record['decision_id'] == decision['id'] and now < datetime.fromisoformat(record['expires'])
+        same = (record and record.get('program_version') == SCHEDULE_FORMAT and record['decision_id'] == decision['id']
+                and now < datetime.fromisoformat(record['expires']))
         if same:
             commands = schedules.decode_commands(record['commands'])
             if commands and now < commands[-1].end and now - datetime.fromisoformat(record['checked_at']) >= timedelta(minutes=5):
@@ -301,12 +343,15 @@ class Controller:
                     result = None
                     detail = {'error': type(error).__name__}
                 if not result or not result.verified:
+                    if self.read_back_pending(result, record, now):
+                        return {'status': 'confirmation pending', 'command_id': record['command_id']}
                     failure = {'checked_at': stamp(now), **(result.detail if result else detail)}
                     self.db.execute("UPDATE commands SET result=json_set(result,'$.verification_failure',json(?)) WHERE id=?",
                                     (encode(failure), record['command_id']))
                     await self.pause(settings, system, f'{system.name}: daily schedule no longer confirmed.', now)
                     return {'status': 'unverified'}
                 record['checked_at'] = stamp(now)
+                record['verified_at'] = stamp(now)
                 stored[system.id] = record
                 self.db.set_meta('control_schedules', stored)
         else:
@@ -336,7 +381,7 @@ class Controller:
                 await self.pause(settings, system, f'{system.name}: device did not confirm the daily schedule.', now)
                 return {'status': 'unverified'}
             record = dict(decision_id=decision['id'], command_id=command_id, commands=payload['commands'],
-                          expires=stamp(expiry), checked_at=stamp(now))
+                          expires=stamp(expiry), checked_at=stamp(now), verified_at=stamp(now), program_version=SCHEDULE_FORMAT)
             stored[system.id] = record
             self.db.set_meta('control_schedules', stored)
             self.release_confirmed(system.id)
@@ -491,6 +536,7 @@ class Controller:
             settings.mode = 'monitor'
             self.db.save_settings(settings, actor)
         self.db.set_meta('control_recovery', None)
+        self.db.set_meta('control_incident', None)
         problems = await self.release_all(settings, why)
         self.db.audit('control_stopped', {'why': why, 'release_problems': problems}, actor)
         if problems:

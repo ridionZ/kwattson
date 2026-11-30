@@ -158,3 +158,70 @@ def test_manual_overlay_preserves_future_plan_and_has_no_overlapping_commands():
     assert [c.mode for c in program] == ['force_charge', 'self_use', 'force_discharge']
     assert all(a.end <= b.start for a, b in zip(program, program[1:]))
     assert program[-1] == base[-1]
+
+
+def test_manual_until_spans_midnight_and_reinstalls_only_the_next_day_program(db, settings, tmp_path):
+    now, controller, device = ready_controller(db, settings, tmp_path)
+    now = now.astimezone(settings.zone).replace(hour=23, minute=0)
+    system = settings.systems[0]
+    def fresh(at):
+        store_system(db, 'main', 'simulator', SystemReading(at, True, soc=90, import_kw=0, export_kw=0))
+        optimizer.plan(db, settings, 0, sunny_points(at, hours=24, peak_kw=0), {}, now=at)
+    fresh(now)
+    end = now + timedelta(hours=2)
+    record = battery_manual.request(db, settings, system, now, mode='hold', end_at=end)
+    async def run():
+        assert (await controller.cycle(settings, now))['executed']
+        first = device.apply_schedule.call_args.args[0]
+        assert all(c.start.astimezone(settings.zone).date() == now.date() for c in first)
+        assert max(c.end for c in first) < end
+        later = now + timedelta(minutes=61)
+        fresh(later)
+        assert (await controller.cycle(settings, later))['executed']
+        assert device.apply_schedule.await_count == 2
+        assert db.meta(battery_manual.KEY)[system.id]['end'] == record['end'] == stamp(end)
+        second = device.apply_schedule.call_args.args[0]
+        assert any(c.mode == 'hold' and c.end == end for c in second)
+    asyncio.run(run())
+
+
+def test_long_manual_mode_on_short_command_device_refreshes_bounded_commands(db, settings, tmp_path):
+    now, controller, device = ready_controller(db, settings, tmp_path)
+    device.supports_battery_schedule = False
+    device.apply = AsyncMock(return_value=CommandResult(True, True))
+    battery_manual.request(db, settings, settings.systems[0], now, mode='hold', minutes=120)
+    async def run():
+        assert (await controller.cycle(settings, now))['executed']
+        first = device.apply.call_args.args[0]
+        assert first.end - first.start <= timedelta(minutes=20)
+        later = now + timedelta(minutes=13)
+        store_system(db, 'main', 'simulator', SystemReading(later, True, soc=90, import_kw=0, export_kw=0))
+        assert (await controller.cycle(settings, later))['executed']
+        assert device.apply.await_count == 2
+    asyncio.run(run())
+
+
+def test_read_outage_keeps_verified_schedule_briefly_but_mismatch_pauses_immediately(db, settings, tmp_path):
+    now, controller, device = ready_controller(db, settings, tmp_path)
+    decision = controller.latest_decision()
+    async def run():
+        await controller.send_schedule(settings, settings.systems[0], device, decision, now)
+        device.verify_schedule.return_value = CommandResult(True, False, {'read_back_unavailable': True})
+        assert (await controller.send_schedule(settings, settings.systems[0], device, decision, now + timedelta(minutes=6)))['status'] == 'confirmation pending'
+        device.release.assert_not_awaited()
+        device.verify_schedule.return_value = CommandResult(True, False, {'read_back_unavailable': False})
+        assert (await controller.send_schedule(settings, settings.systems[0], device, decision, now + timedelta(minutes=7)))['status'] == 'unverified'
+        device.release.assert_awaited()
+    asyncio.run(run())
+
+
+def test_read_outage_grace_has_a_deadline(db, settings, tmp_path):
+    now, controller, device = ready_controller(db, settings, tmp_path)
+    decision = controller.latest_decision()
+    async def run():
+        await controller.send_schedule(settings, settings.systems[0], device, decision, now)
+        device.verify_schedule.return_value = CommandResult(True, False, {'read_back_unavailable': True})
+        result = await controller.send_schedule(settings, settings.systems[0], device, decision, now + timedelta(minutes=10))
+        assert result['status'] == 'unverified'
+        device.release.assert_awaited()
+    asyncio.run(run())

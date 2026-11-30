@@ -28,16 +28,16 @@ from .base import BatteryCommand, CommandResult, PluginConfig, PluginError, Secr
 
 HOSTS = {'global': 'https://www.foxesscloud.com'}
 READ = {'/op/v0/device/list', '/op/v1/device/real/query', '/op/v0/device/history/query', '/op/v1/device/detail', '/op/v0/device/battery/soc/get',
-        '/op/v2/device/scheduler/get', '/op/v3/device/scheduler/get', '/op/v1/device/scheduler/get/flag'}
-WRITE = {'/op/v2/device/scheduler/enable', '/op/v3/device/scheduler/enable', '/op/v1/device/scheduler/set/flag'}
+        '/op/v2/device/scheduler/get', '/op/v3/device/scheduler/get', '/op/v1/device/scheduler/get/flag', '/op/v0/device/setting/get'}
+WRITE = {'/op/v2/device/scheduler/enable', '/op/v3/device/scheduler/enable', '/op/v1/device/scheduler/set/flag', '/op/v0/device/setting/set'}
 COUNTERS = {'loads': 'load_kwh', 'gridConsumption': 'import_kwh', 'feedin': 'export_kwh', 'PVEnergyTotal': 'solar_kwh'}
 VARIABLES = ['pvPower', 'loadsPower', 'feedinPower', 'gridConsumptionPower', 'batChargePower', 'batDischargePower',
              'generationPower', 'SoC', 'batTemperature', 'runningState', *COUNTERS]
 FAULT_STATES = {'165', '166'}
 SCHEDULER_READ_ATTEMPTS = 5
 SCHEDULER_READ_PAUSE = 2
-SCHEDULER_READ_TIMEOUT = 15
-SCHEDULER_REQUEST_TIMEOUT = 3
+SCHEDULER_READ_TIMEOUT = 45
+SCHEDULER_REQUEST_TIMEOUT = 12
 DAILY_SCHEDULER_READ_ATTEMPTS = 12
 MODES = {'self_use': 'SelfUse', 'hold': 'SelfUse', 'export_priority': 'Feedin',
          'force_charge': 'ForceCharge', 'force_discharge': 'ForceDischarge'}
@@ -94,6 +94,7 @@ class FoxESSCloud(SystemPlugin):
     can_control = True
     supported_modes = tuple(MODES)
     control_notes = ('Confirms one schedule for the rest of each day and changes it when the adopted plan changes materially. '
+                     'Verified self-use defaults cover gaps, with reserve and ceiling following the configured battery settings. '
                      'Groups repeat daily if the controller is offline; stop and safety guards disable the scheduler while online. '
                      'Scheduler power is capped at the reported AC limit; battery charge power is a separate DC limit.')
 
@@ -104,6 +105,7 @@ class FoxESSCloud(SystemPlugin):
         super().__init__(*args)
         self._serial_key = None
         self._serial = None
+        self._default_cache = None
 
     @property
     def supports_battery_schedule(self):
@@ -329,12 +331,58 @@ class FoxESSCloud(SystemPlugin):
         return CommandResult(accepted=True, verified=disabled,
                              detail={'scheduler_enabled': not disabled, 'read_back_attempts': attempts})
 
-    def _schedule_groups(self, commands, metadata):
+    async def _default_group(self, sn, *, configure=False):
+        """Only omit filler when the inverter's actual fallback mode/limits are known."""
+        cached = self._default_cache
+        if not configure and cached and cached[0] == sn and 0 <= time.monotonic() - cached[1] < 1200:
+            return cached[2]
+        try:
+            default = await self._read_default_group(sn, configure=configure)
+        except (PluginError, ValueError, TypeError):
+            # Older firmware may not expose or accept default settings. Its
+            # ordinary self-use groups must remain explicit instead.
+            default = None
+        # Three default reads on every five-minute schedule check would exhaust
+        # FoxESS's 1440-call daily allowance alongside normal telemetry. Refresh
+        # defaults at least every twenty minutes; every schedule write bypasses this cache.
+        self._default_cache = (sn, time.monotonic(), default) if default else None
+        return default
+
+    async def _read_default_group(self, sn, *, configure=False):
+        mode = await self._request('/op/v0/device/setting/get', {'sn': sn, 'key': 'WorkMode'})
+        if (mode.get('result') or {}).get('value') != 'SelfUse':
+            return None
+        soc = (await self._request('/op/v0/device/battery/soc/get', {'sn': sn})).get('result') or {}
+        minimum, maximum = _number(soc.get('minSocOnGrid')), _number(soc.get('maxSoc'))
+        if maximum is None:
+            maximum = _number(((await self._request('/op/v0/device/setting/get', {'sn': sn, 'key': 'MaxSoc'})).get('result') or {}).get('value'))
+        if minimum is None or maximum is None:
+            return None
+        if configure:
+            # Only adjust the default when it is already SelfUse. These are the
+            # same owner-commissioned reserve/ceiling otherwise repeated in filler
+            # groups. Read back each setting before relying on an unscheduled gap.
+            for key, value, desired in (('MinSocOnGrid', minimum, math.ceil(self.system.battery.reserve_pct)),
+                                        ('MaxSoc', maximum, math.floor(self.system.battery.max_soc_pct))):
+                if value == desired:
+                    continue
+                await self._request('/op/v0/device/setting/set', {'sn': sn, 'key': key, 'value': str(desired)}, write=True)
+                reply = await self._request('/op/v0/device/setting/get', {'sn': sn, 'key': key})
+                actual = _number((reply.get('result') or {}).get('value'))
+                if actual != desired:
+                    return None  # Keep explicit self-use coverage while the default is unconfirmed.
+                if key == 'MinSocOnGrid':
+                    minimum = actual
+                else:
+                    maximum = actual
+        return dict(workMode='SelfUse', extraParam={'minSocOnGrid': minimum, 'maxSoc': maximum})
+
+    def _schedule_groups(self, commands, metadata, default=None):
         if not commands:
             raise PluginError('A daily schedule must contain at least one time group')
         limit = _scheduler_power_limit(metadata, self.system.ac_kw)
         maximum = metadata.get('maxGroupCount')
-        if not isinstance(maximum, (int, float)) or len(commands) > maximum:
+        if not isinstance(maximum, (int, float)):
             raise PluginError('FoxESS cannot hold this daily schedule; use short commands instead')
         zone = ZoneInfo(self.context.timezone)
         day = commands[0].start.astimezone(zone).date()
@@ -352,16 +400,30 @@ class FoxESSCloud(SystemPlugin):
             group = self._group(command, limit)
             group.pop('enable')  # v3 schedules have no per-group enable field.
             _validate_group(group, metadata.get('properties') or {})
-            groups.append(group)
+            if not (default and _same_group(group, {**default, **{k: group[k] for k in ('startHour', 'startMinute', 'endHour', 'endMinute')}})):
+                # Ordinary self-use is provided by the verified inverter default.
+                # Raised-reserve holds and other exceptional modes remain explicit.
+                if groups and _adjacent_group(groups[-1], group):
+                    groups[-1].update(endHour=group['endHour'], endMinute=group['endMinute'])
+                else:
+                    groups.append(group)
             previous = command.end
+        if len(groups) > maximum:
+            raise PluginError('FoxESS cannot hold this daily schedule; use short commands instead')
         return groups, limit
 
     async def apply_schedule(self, commands: list[BatteryCommand]) -> CommandResult:
         sn = await self.serial()
         back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': sn})
         metadata = back.get('result') or {}
-        groups, limit = self._schedule_groups(commands, metadata)
-        if _same_schedule(groups, metadata, datetime.now(ZoneInfo(self.context.timezone))):
+        default = await self._default_group(sn, configure=True)
+        groups, limit = self._schedule_groups(commands, metadata, default)
+        if not groups:
+            result = await self.release()
+            result.detail.update(groups=[], default_self_use=True)
+            return result
+        active_count = sum(not ('enable' in group and _same_number(group['enable'], 0)) for group in metadata.get('groups', []) if isinstance(group, dict))
+        if active_count <= len(groups) and _same_schedule(groups, metadata, datetime.now(ZoneInfo(self.context.timezone)), default):
             return CommandResult(True, True, {'groups': groups, 'scheduler_power_limit_w': limit, 'reused': True})
         await self._request('/op/v3/device/scheduler/enable', {'deviceSN': sn, 'groups': groups}, write=True)
         await self._request('/op/v1/device/scheduler/set/flag', {'deviceSN': sn, 'enable': 1}, write=True)
@@ -376,7 +438,7 @@ class FoxESSCloud(SystemPlugin):
                         async with asyncio.timeout(12):
                             back = await self._request('/op/v3/device/scheduler/get', {'deviceSN': sn})
                         result = back.get('result') or {}
-                        verified = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
+                        verified = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)), default)
                         checks.append({'enabled': _same_number(result.get('enable'), 1), 'matched': verified})
                         if not verified:
                             checks[-1]['received_groups'] = _diagnostic_groups(result.get('groups'))
@@ -397,6 +459,8 @@ class FoxESSCloud(SystemPlugin):
         detail = {}
         try:
             async with asyncio.timeout(SCHEDULER_READ_TIMEOUT):
+                async with asyncio.timeout(SCHEDULER_REQUEST_TIMEOUT):
+                    default = await self._default_group(sn)
                 for attempt in range(SCHEDULER_READ_ATTEMPTS):
                     if attempt:
                         await asyncio.sleep(SCHEDULER_READ_PAUSE)
@@ -407,17 +471,25 @@ class FoxESSCloud(SystemPlugin):
                         checks.append({'error': type(error).__name__})
                         continue
                     result = back.get('result') or {}
-                    groups, limit = self._schedule_groups(commands, result)
-                    matched = _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)))
+                    groups, limit = self._schedule_groups(commands, result, default)
+                    # An all-default program is confirmed by the disabled master switch.
+                    matched = (_same_number(result.get('enable'), 0) if not groups else
+                               _same_schedule(groups, result, datetime.now(ZoneInfo(self.context.timezone)), default))
                     checks.append({'enabled': _same_number(result.get('enable'), 1), 'matched': matched})
                     detail = {'scheduler_power_limit_w': limit}
                     if matched:
                         return CommandResult(True, True, {**detail, 'read_back_checks': checks})
                     detail.update(expected_groups=groups, received_groups=_diagnostic_groups(result.get('groups')),
                                   enabled=_same_number(result.get('enable'), 1))
-        except TimeoutError:
-            pass
-        return CommandResult(True, False, {**detail, 'read_back_checks': checks})
+        except (TimeoutError, httpx.TransportError) as error:
+            checks.append({'error': type(error).__name__})
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status not in (408, 429) and not 500 <= status < 600:
+                raise
+            checks.append({'error': 'HTTPStatusError', 'http_status': status})
+        return CommandResult(True, False, {**detail, 'read_back_checks': checks,
+                                          'read_back_unavailable': bool(checks) and all('error' in check for check in checks)})
 
 
 def _scheduler_power_limit(result: dict | None, ac_kw: float) -> int:
@@ -481,19 +553,29 @@ def _diagnostic_groups(groups):
     return result
 
 
-def _same_schedule(sent, result, local_now=None):
+def _adjacent_group(left, right):
+    return ((left['endHour'], left['endMinute']) == (right['startHour'], right['startMinute'])
+            and left['workMode'] == right['workMode'] and left['extraParam'] == right['extraParam'])
+
+
+def _same_schedule(sent, result, local_now=None, default=None):
     if not isinstance(result, dict) or not _same_number(result.get('enable'), 1):
         return False
     # Compare the remaining timeline. Firmware may split, merge or drop elapsed
     # groups. Every future minute must have the same mode, limits and coverage.
     minute = local_now.hour * 60 + local_now.minute if local_now else 0
+    if default:
+        default = {**default, 'startHour': 0, 'startMinute': 0, 'endHour': 0, 'endMinute': 1}
     def timeline(groups):
         if not isinstance(groups, list):
             return None
-        slots = {}
+        slots = dict.fromkeys(range(minute, 1440), default) if default else {}
+        occupied = set()
         for group in groups:
             if not isinstance(group, dict):
                 return None
+            if 'enable' in group and _same_number(group['enable'], 0):
+                continue  # Disabled cloud records do not execute and may overlap current groups.
             try:
                 parts = [_number(group.get(k)) for k in ('startHour', 'startMinute', 'endHour', 'endMinute')]
             except (TypeError, ValueError, OverflowError):
@@ -506,8 +588,9 @@ def _same_schedule(sent, result, local_now=None):
                 return None
             normalized = {**group, 'startHour': 0, 'startMinute': 0, 'endHour': 0, 'endMinute': 1}
             for i in range(max(minute, start), end):
-                if i in slots:
+                if i in occupied:
                     return None
+                occupied.add(i)
                 slots[i] = normalized
         return slots
     left, right = timeline(sent), timeline(result.get('groups'))

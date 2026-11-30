@@ -270,6 +270,16 @@ prevents the write. This avoids acknowledged but unapplied commands when the DC 
 limit exceeds the scheduler's AC limit. The command result records the applied group and
 the scheduler power limit; enabled-schedule read-back and telemetry checks still apply.
 
+Native v3 programs omit ordinary self-use filler only after reading the inverter's default WorkMode
+and global SOC settings. If the mode is already SelfUse, applying a program synchronises and reads
+back its reserve and ceiling to the commissioned battery settings. An unknown or unconfirmed default
+keeps explicit coverage; raised-reserve holds remain explicit. Identical adjacent exceptional groups
+merge across tariff boundaries. All-default programs disable the master switch. Disabled historical
+groups are ignored during verification; overlapping enabled groups or changed limits still fail.
+Default settings are read before each program write and cached for at most twenty minutes between
+read-only checks, limiting additional lookups against FoxESS's 1440-call daily API allowance.
+The public API exposes effective groups but no deletion operation for the app's disabled history.
+
 ## 8. Plan adoption and daily control
 
 The worker normally forecasts and solves hourly. EV events, policy changes and the local
@@ -300,6 +310,14 @@ schedule is read back before acceptance and checked again every five minutes wit
 An unchanged adopted plan does not refresh rolling windows. Materially changed plans replace
 the remaining schedule; already-completed groups do not force a rewrite. Stop, stale data,
 faults, and unconfirmed schedules disable the scheduler. Other plugins retain short commands.
+
+FoxESS schedule reads use a 45-second total budget with individual reads bounded at 12 seconds.
+Only unavailable reads (timeouts, transport errors, transient HTTP failures) receive a grace period
+of ten minutes since the last positive verification of an existing program; they do not resend writes.
+A confirmed mismatch still pauses immediately. Initial writes must be confirmed before acceptance.
+One unresolved control incident sends one alert across retries, while status/audit retain failures.
+Thirty minutes of confirmed healthy control closes the incident. Upgrades rebuild older program
+formats once, independently of whether a new energy plan has been adopted.
 
 History defaults to adopted decisions and six-hour checkpoints. Full detail follows the
 storage profile selected under Settings → Data & privacy.

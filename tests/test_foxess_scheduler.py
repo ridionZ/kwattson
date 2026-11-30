@@ -12,6 +12,16 @@ from kwattson.plugins.base import BatteryCommand, PluginError
 from kwattson.plugins.foxess import FoxConfig, FoxESSCloud
 
 
+READ_DEFAULT = FoxESSCloud._default_group
+
+
+@pytest.fixture(autouse=True)
+def unknown_default_on_older_inverter(monkeypatch):
+    # Existing fixtures represent older firmware without readable default settings.
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(FoxESSCloud, '_default_group', AsyncMock(return_value=None))
+
+
 @pytest.mark.parametrize('failure', [None, 'disabled', 'missing_cutoff', 'wrong_cutoff', 'slow_readback'])
 def test_scheduler_waits_for_matching_enabled_group_without_rewriting(monkeypatch, failure):
     battery = BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5)
@@ -274,3 +284,133 @@ def test_daily_schedule_waits_beyond_five_stale_reads_without_rewriting(monkeypa
     assert result.verified
     assert len(checks) == 7
     assert len(writes) == 2
+
+
+def test_default_self_use_must_confirm_owner_limits_before_omitting_filler(monkeypatch):
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15), ac_kw=5))
+    minimum = 10
+    writes = []
+    async def request(path, payload, write=False):
+        nonlocal minimum
+        if write:
+            assert payload['key'] == 'MinSocOnGrid'
+            writes.append(payload['value'])
+            minimum = int(payload['value'])
+            return {'errno': 0}
+        if path.endswith('/soc/get'):
+            return {'result': {'minSocOnGrid': minimum, 'minSoc': 10}}
+        return {'result': {'value': {'WorkMode': 'SelfUse', 'MaxSoc': '100', 'MinSocOnGrid': str(minimum)}[payload['key']]}}
+    monkeypatch.setattr(fox, '_request', request)
+    default = asyncio.run(READ_DEFAULT(fox, 'example', configure=True))
+    assert writes == ['15'] and default['extraParam']['minSocOnGrid'] == 15
+    start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    commands = [BatteryCommand('self_use', start, start + timedelta(hours=11)),
+                BatteryCommand('force_charge', start + timedelta(hours=11), start + timedelta(hours=14), 4, 100),
+                BatteryCommand('self_use', start + timedelta(hours=14), start + timedelta(hours=18)),
+                BatteryCommand('force_discharge', start + timedelta(hours=18), start + timedelta(hours=21), 4, 40),
+                BatteryCommand('self_use', start + timedelta(hours=21), start + timedelta(hours=24))]
+    groups, _ = fox._schedule_groups(commands, {'maxGroupCount': 2}, default)
+    assert [g['workMode'] for g in groups] == ['ForceCharge', 'ForceDischarge']
+    # A raised-reserve hold is not ordinary self-use and cannot be discarded.
+    groups, _ = fox._schedule_groups([BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=80)], {'maxGroupCount': 2}, default)
+    assert groups[0]['extraParam']['minSocOnGrid'] == 80
+
+
+def test_unconfirmed_default_limit_keeps_explicit_coverage(monkeypatch):
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15), ac_kw=5))
+    async def request(path, payload, write=False):
+        if write:return {'errno': 0}  # Acknowledged but not yet changed.
+        if path.endswith('/soc/get'):return {'result': {'minSocOnGrid': 10, 'maxSoc': 100}}
+        return {'result': {'value': 'SelfUse' if payload['key'] == 'WorkMode' else '10'}}
+    monkeypatch.setattr(fox, '_request', request)
+    assert asyncio.run(READ_DEFAULT(fox, 'example', configure=True)) is None
+    start = utcnow().replace(hour=0)
+    groups,_ = fox._schedule_groups([BatteryCommand('self_use', start, start + timedelta(hours=1))], {'maxGroupCount': 96})
+    assert groups[0]['extraParam']['minSocOnGrid'] == 15
+
+
+def test_default_read_cache_is_bounded_and_never_skips_prewrite_checks(monkeypatch):
+    from unittest.mock import AsyncMock
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'), None)
+    clock = [0]
+    monkeypatch.setattr(foxess, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    read = AsyncMock(return_value={'workMode': 'SelfUse', 'extraParam': {'minSocOnGrid':15,'maxSoc':100}})
+    monkeypatch.setattr(fox, '_read_default_group', read)
+    async def run():
+        await READ_DEFAULT(fox,'example')
+        clock[0]=300
+        await READ_DEFAULT(fox,'example')
+        assert read.await_count==1
+        clock[0]=1201
+        await READ_DEFAULT(fox,'example')
+        assert read.await_count==2
+        await READ_DEFAULT(fox,'example',configure=True)
+        assert read.await_count==3
+    asyncio.run(run())
+
+
+def test_compact_program_replaces_effective_groups_and_all_default_disables_scheduler(monkeypatch):
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5), ac_kw=5))
+    default = {'workMode': 'SelfUse', 'extraParam': {'minSocOnGrid': 15, 'maxSoc': 100}}
+    monkeypatch.setattr(fox, '_default_group', AsyncMock(return_value=default))
+    start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):return start.astimezone(tz)
+    monkeypatch.setattr(foxess, 'datetime', Clock)
+    commands = [BatteryCommand('self_use',start,start + timedelta(hours=11)),
+                BatteryCommand('force_charge',start + timedelta(hours=11),start + timedelta(hours=14),4,100),
+                BatteryCommand('self_use',start + timedelta(hours=14),start + timedelta(hours=24))]
+    state = {'enable': 0,'maxGroupCount':96,'groups':[]}
+    writes = []
+    async def request(path,payload,write=False):
+        if write:
+            writes.append((path,deepcopy(payload)))
+            if path.endswith('/scheduler/enable'):state['groups']=deepcopy(payload['groups'])
+            else:state['enable']=payload['enable']
+        return {'result':deepcopy(state)}
+    monkeypatch.setattr(fox,'_request',request)
+    async def run():
+        assert (await fox.apply_schedule(commands)).verified
+        assert [g['workMode'] for g in state['groups']] == ['ForceCharge']
+        assert (await fox.verify_schedule(commands)).verified
+        assert len(writes)==2
+        only_default=[BatteryCommand('self_use',start,start + timedelta(hours=24))]
+        assert (await fox.apply_schedule(only_default)).verified
+        assert state['enable']==0
+        assert (await fox.verify_schedule(only_default)).verified
+    asyncio.run(run())
+
+
+def test_default_timeline_ignores_disabled_history_but_detects_active_changes():
+    default = {'workMode': 'SelfUse', 'extraParam': {'minSocOnGrid': 15, 'maxSoc': 100}}
+    charge = dict(startHour=11, startMinute=0, endHour=14, endMinute=0, workMode='ForceCharge',
+                  extraParam=dict(minSocOnGrid=15, maxSoc=100, fdPwr=5000))
+    disabled = {**charge, 'enable': 0, 'workMode': 'Invalid'}
+    assert foxess._same_schedule([charge], {'enable': 1, 'groups': [disabled, charge]}, default=default)
+    filler = {**charge, 'startHour': 0, 'endHour': 11, **default}
+    assert foxess._same_schedule([charge], {'enable': 1, 'groups': [filler, charge]}, default=default)
+    wrong = {**filler, 'extraParam': {**default['extraParam'], 'minSocOnGrid': 10}}
+    assert not foxess._same_schedule([charge], {'enable': 1, 'groups': [wrong, charge]}, default=default)
+    assert not foxess._same_schedule([charge], {'enable': 1, 'groups': [{**charge, 'enable': 0}]}, default=default)
+
+
+def test_schedule_read_outage_is_distinct_from_a_confirmed_mismatch(monkeypatch):
+    fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5), ac_kw=5))
+    start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    command = BatteryCommand('force_charge', start, start + timedelta(hours=23), 4, 100)
+    async def unavailable(*args, **kwargs):raise httpx.ReadTimeout('synthetic')
+    monkeypatch.setattr(fox, '_request', unavailable)
+    monkeypatch.setattr(foxess, 'SCHEDULER_READ_PAUSE', 0)
+    result = asyncio.run(fox.verify_schedule([command]))
+    assert not result.verified and result.detail['read_back_unavailable']
+    async def mismatched(*args, **kwargs):return {'result': {'enable': 0, 'maxGroupCount': 96, 'groups': []}}
+    monkeypatch.setattr(fox, '_request', mismatched)
+    result = asyncio.run(fox.verify_schedule([command]))
+    assert not result.verified and not result.detail['read_back_unavailable']
