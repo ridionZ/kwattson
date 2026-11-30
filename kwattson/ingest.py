@@ -41,6 +41,24 @@ def store_vehicle(db: Database, vehicle_id: str, plugin: str, r: VehicleReading)
     home_charging.observe_vehicle(db, vehicle_id, plugin, r)
 
 
+def solar_limited(system, reading, export_limit=None, site_export=None):
+    """Possible curtailed PV, including an export cap below inverter nameplate."""
+    value = lambda key: reading.get(key) if isinstance(reading, dict) else getattr(reading, key, None)
+    if (value('pv_kw') or 0) <= .5:
+        return False
+    output = value('ac_output_kw')
+    if output is None:
+        output = (value('pv_kw') or 0) - (value('charge_kw') or 0) + (value('discharge_kw') or 0)
+    if output >= .97 * system.ac_kw:
+        return True
+    battery = system.battery
+    no_charge_room = (not battery or value('soc') is None or value('soc') >= battery.max_soc_pct - 1
+                      or value('charge_kw') is None or value('charge_kw') >= .97 * battery.charge_kw)
+    export = site_export if site_export is not None else value('export_kw')
+    return bool(no_charge_room and export_limit is not None and export is not None
+                and export >= max(0, export_limit * .97))
+
+
 def combine(settings: Settings, readings: dict[str, SystemReading], ev_kw: float = 0.0, ev_estimated: bool = False) -> dict | None:
     """Merge per-system readings into one site reading.
 
@@ -71,8 +89,7 @@ def combine(settings: Settings, readings: dict[str, SystemReading], ev_kw: float
         if system.battery and reading.soc is not None:
             stored += system.battery.capacity_kwh * reading.soc / 100
             capacity += system.battery.capacity_kwh
-        output = reading.ac_output_kw if reading.ac_output_kw is not None else (reading.pv_kw or 0) - (reading.charge_kw or 0) + (reading.discharge_kw or 0)
-        if system.coupling == 'dc' and (reading.pv_kw or 0) > 0.5 and output >= 0.97 * system.ac_kw:
+        if solar_limited(system, reading, settings.site.export_kw, meter.export_kw):
             limited = True
     details = {k: v.as_dict() for k, v in readings.items()}
     counters = {}

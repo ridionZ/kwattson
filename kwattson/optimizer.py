@@ -19,7 +19,8 @@ optimiser therefore keeps battery headroom ahead of peak sun when that is worth
 more than filling it early ("export_priority" action).
 
 Objective: import cost - export credit + wear*discharge - value of energy left
-at the horizon end (+ tiny tie-breakers). Daily allowances (e.g. 50 kWh free,
+at the horizon end. A second solve prefers earlier stored energy without
+increasing that financial objective. Daily allowances (e.g. 50 kWh free,
 30 kWh premium export) are modelled as two price tiers with the cheaper/better
 tier capped by what is left of today's allowance (measured, gaps counted
 conservatively).
@@ -47,8 +48,9 @@ from .dispatch import overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.12'
+VERSION = 'milp-dc-coupled-v1.13'
 EPS = 1e-6
+ECONOMIC_TOLERANCE_AUD = 1e-5
 
 
 def dispatch_policy(settings: Settings) -> str:
@@ -136,7 +138,7 @@ class Model:
         self.row_lo.append(lo)
         self.row_hi.append(hi)
 
-    def solve(self, seconds=10.0):
+    def solve(self, seconds=10.0, *, relative_gap=0.005):
         n = len(self.cost)
         matrix = lil_matrix((len(self.rows), n))
         for j, terms in enumerate(self.rows):
@@ -147,7 +149,7 @@ class Model:
         integer = np.array(self.integer)
         result = milp(np.array(self.cost), integrality=integer, bounds=Bounds(lo, hi),
                       constraints=LinearConstraint(matrix, self.row_lo, self.row_hi),
-                      options={'time_limit': seconds, 'mip_rel_gap': 0.005})
+                      options={'time_limit': seconds, 'mip_rel_gap': relative_gap})
         if result.x is None:
             return None, result
         x = result.x
@@ -306,6 +308,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
     terminal_value = settings.forecast.terminal_value_factor * float(np.quantile(final, 0.2)) if final else 0.0
 
     m = Model()
+    early_storage = {}
     idx: list[dict] = []
     groups: dict[tuple, list[int]] = defaultdict(list)
     previous_soc: dict[str, int | None] = {s.id: None for s in systems}
@@ -335,7 +338,9 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
             pv = max(0.0, p['solar_by_system'].get(s.id, 0.0))
             sv = {}
             sv['pv_ac'] = m.var(hi=pv)
-            sv['curt'] = m.var(cost=1e-4, hi=pv)
+            # Clipped solar has no artificial monetary cost. Its value comes
+            # only from useful storage, avoided imports or actual export credit.
+            sv['curt'] = m.var(hi=pv)
             pv_ac_all.append(sv['pv_ac'])
             balance[sv['pv_ac']] = 1
             output = {sv['pv_ac']: 1}
@@ -346,13 +351,12 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 ceiling = b.capacity_kwh * b.max_soc_pct / 100
                 start = initial.get(s.id, floor)
                 sv['pv_bat'] = m.var(hi=pv)
-                sv['grid_bat'] = m.var(cost=1e-5, hi=min(s.ac_kw, b.charge_kw) * h if p['charge_allowed'] else 0)
+                sv['grid_bat'] = m.var(hi=min(s.ac_kw, b.charge_kw) * h if p['charge_allowed'] else 0)
                 sv['dis'] = m.var(cost=b.wear_cents_per_kwh / 100, hi=0 if hold else min(b.discharge_kw, s.ac_kw) * h)
                 # Never plan below the current level if already under the floor (no invented energy).
-                # Tiny reward for stored energy, decaying with lead time: among equally good
-                # plans prefer charging sooner (more robust to forecast error), without
-                # outweighing real price differences (max ~0.5c/kWh over a whole day).
-                sv['soc'] = m.var(cost=-1e-4 * 0.99 ** i, lo=min(floor, start), hi=max(ceiling, start))
+                sv['soc'] = m.var(lo=min(floor, start), hi=max(ceiling, start))
+                # Weight elapsed hours, not the number of tariff-split intervals.
+                early_storage[sv['soc']] = -h * math.exp(-p['lead_minutes'] / (24 * 60))
                 y = m.var(lo=0, hi=1, integer=True)
                 m.add({sv['pv_bat']: 1, sv['grid_bat']: 1, y: -b.charge_kw * h}, hi=0)
                 m.add({sv['dis']: 1, y: b.discharge_kw * h}, hi=b.discharge_kw * h)
@@ -399,6 +403,22 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
 
     began = time.monotonic()
     x, result = m.solve()
+    financial_cost = np.array(m.cost)
+    primary_value = float(financial_cost @ x) if x is not None else None
+    early_fill_applied = False
+    if x is not None and early_storage:
+        # Preserve the best verified monetary result. A clipped kWh must never
+        # outweigh a real cent, nor may an early-fill preference spend export income.
+        m.add({i: value for i, value in enumerate(financial_cost) if value},
+              hi=primary_value + ECONOMIC_TOLERANCE_AUD)
+        m.cost = [early_storage.get(i, 0.0) for i in range(len(m.cost))]
+        remaining = 10 - (time.monotonic() - began)
+        if remaining > .1:
+            earlier, _ = m.solve(seconds=remaining, relative_gap=1e-6)
+            if earlier is not None and float(financial_cost @ earlier) <= primary_value + ECONOMIC_TOLERANCE_AUD + 1e-7:
+                x = earlier
+                early_fill_applied = True
+        m.cost = financial_cost.tolist()
     solve_seconds = round(time.monotonic() - began, 3)
     baseline = self_use(settings, points, prices, initial)
     intervals = []
@@ -445,6 +465,8 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
     summary = dict(
         solver=solver, solver_status=int(result.status), solver_message=str(result.message)[:200], solve_seconds=solve_seconds,
         objective='import cost − export credit + battery wear − value of energy left at horizon end',
+        early_fill_applied=early_fill_applied, economic_tolerance_aud=ECONOMIC_TOLERANCE_AUD,
+        financial_objective_aud=float(financial_cost @ x) if x is not None else None,
         plan_cash_aud=plan_cash, baseline_cash_aud=base_cash, wear_aud=float(wear),
         end_stored_kwh=end_plan, baseline_end_stored_kwh=end_base, terminal_value_per_kwh=terminal_value,
         modelled_saving_aud=base_cash - plan_cash + stored_value,
@@ -562,12 +584,9 @@ def explain(settings: Settings, intervals: list[dict], i: int, action: str) -> s
         return (f"Export battery energy at {_cents(price['sell'])}. Keep at least {reserve} for the minimum "
                 f"reserve and forecast {demand} through 6 am. Cheapest refill ahead is {_cents(refill)}.")
     if action == 'export_priority':
-        clip = sum(x['base']['curtailed'] for x in later[:16])
-        if clip > 0.2:
-            return (f"Send solar to the grid first and let the battery take only what the inverter can't pass. "
-                    f"Keeps room for about {clip:.1f} kWh of peak solar above the inverter's AC limit that a full battery would waste.")
         return (f"Export solar at {_cents(price['sell'])} instead of storing it now; "
-                'the optimiser accounts for replacement charging, export limits and battery wear across the forecast.')
+                'the financial plan accounts for later charging, export limits and battery wear. '
+                'Battery headroom is retained only when it improves that result.')
     if action == 'hold':
         expensive = max(later, key=lambda x: x['price']['buy'], default=None)
         if expensive and expensive['price']['buy'] > price['buy']:

@@ -1,0 +1,149 @@
+{
+  "title": "Free-import / premium-export timer comparison",
+  "date_local": "2026-11-30",
+  "timezone": "Australia/Brisbane",
+  "source_revision": "3035e5e",
+  "revised_optimizer": "milp-dc-coupled-v1.13",
+  "method": {
+    "simple_strategy": "Force charge at maximum configured power to maximum SOC during zero-price imports; force discharge at maximum configured power toward minimum reserve during 15c premium exports; self-use otherwise.",
+    "constraints": "Both replays use the same PV, household demand, initial battery energy, efficiency, physical import/export/charge/discharge limits, tariff allowances, and five-minute tariff transition buffers. No hardware commands were sent.",
+    "no_ev_forecast_scenarios": "Use saved risk-adjusted forecasts with all EV demand removed from both strategies. Re-solve each optimizer over the available forecast horizon and replay its merged daily commands. The revised comparison retains the original forecasts to isolate planner changes; it does not include the solar-model correction.",
+    "storage_valuation_aud_per_stored_kwh": 0.1565327441783348,
+    "storage_valuation_basis": "Sensitivity valuing remaining stored energy at next-morning 16.5c import rate times discharge efficiency; an assumption, not cash earned.",
+    "wear_assumption_aud_per_discharged_kwh": 0.03,
+    "wear_caveat": "Configured flat economic allowance, not measured damage, calibrated LiFePO4 degradation or replacement timing. Zero-wear results are also reported. Charging is not counted twice.",
+    "negative_cost_means": "Net electricity credit. Fixed daily supply charges are omitted because identical between strategies.",
+    "historical_comparison": "Measured operation vs hypothetical simple replay on measured household demand and PV. Exclude any day reporting vehicle charging or more than 0.05 kWh EV in a half-hour. Require 90% coverage and initial measured SOC within ten minutes of midnight. This is not a replay of the latest optimizer with its original weather forecasts.",
+    "limitations": [
+      "Only two fully observed non-EV days in the ten-day export; not sufficient for general annual savings claims.",
+      "Measured PV can already be constrained; no reconstructed PV is measured generation.",
+      "Forecast scenario results are conditional on the saved weather/load forecast and configured risk choice.",
+      "Daily remaining-energy valuation is uncertain; cash, wear and ending SOC are reported separately.",
+      "Historical recorded operation includes earlier software, forecast errors and hardware execution differences."
+    ]
+  },
+  "historical": {
+    "excluded_ev_days": [
+      "2026-11-20",
+      "2026-11-21",
+      "2026-11-24",
+      "2026-11-25",
+      "2026-11-26",
+      "2026-11-27",
+      "2026-11-28",
+      "2026-11-29"
+    ],
+    "days": [
+      {
+        "day": "2026-11-22",
+        "coverage": 1.0,
+        "actual_cash_aud": -2.098,
+        "dumb_cash_aud": -2.788,
+        "actual_end_soc": 45.0,
+        "dumb_end_soc": 45.2,
+        "actual_wear_aud": 0.855,
+        "dumb_wear_aud": 0.731,
+        "dumb_gain_cash_aud": 0.689,
+        "dumb_gain_with_wear_and_storage_aud": 0.829
+      },
+      {
+        "day": "2026-11-23",
+        "coverage": 1.0,
+        "actual_cash_aud": -2.232,
+        "dumb_cash_aud": -3.006,
+        "actual_end_soc": 50.0,
+        "dumb_end_soc": 47.8,
+        "actual_wear_aud": 0.898,
+        "dumb_wear_aud": 0.692,
+        "dumb_gain_cash_aud": 0.773,
+        "dumb_gain_with_wear_and_storage_aud": 0.832
+      }
+    ]
+  },
+  "no_ev_forecast_scenarios": [
+    {
+      "scenario": "midnight_forecast",
+      "as_of": "2026-11-29T14:00:08+00:00",
+      "initial_soc": 52.000000000000014,
+      "ev_kwh": 0,
+      "forecast_id": 1134,
+      "strategies": {
+        "simple_timers": {
+          "cash_aud": -3.10734985103831,
+          "wear_aud": 0.6371313075628398,
+          "end_soc": 51.815256952225816,
+          "free_end_soc": 100.0,
+          "discharged_kwh": 21.237710252094658,
+          "cost_with_storage_zero_wear_aud": -6.508201733621312,
+          "cost_with_storage_configured_wear_aud": -5.871070426058472
+        },
+        "current_optimizer": {
+          "cash_aud": -3.9207951908579433,
+          "wear_aud": 0.6370524000920041,
+          "end_soc": 42.89331865530915,
+          "free_end_soc": 91.0714494304532,
+          "discharged_kwh": 21.235080003066805,
+          "cost_with_storage_zero_wear_aud": -6.7360629725778685,
+          "cost_with_storage_configured_wear_aud": -6.099010572485865
+        },
+        "revised_optimizer": {
+          "cash_aud": -3.8167833724639566,
+          "wear_aud": 0.6370833697465402,
+          "end_soc": 47.604349837909496,
+          "free_end_soc": 95.78507580203735,
+          "discharged_kwh": 21.236112324884676,
+          "cost_with_storage_zero_wear_aud": -6.941255821083933,
+          "cost_with_storage_configured_wear_aud": -6.304172451337394
+        }
+      }
+    },
+    {
+      "scenario": "latest_forecast",
+      "as_of": "2026-11-30T02:03:34+00:00",
+      "initial_soc": 61.999999999999986,
+      "ev_kwh": 0,
+      "forecast_id": 1146,
+      "strategies": {
+        "simple_timers": {
+          "cash_aud": -2.560030005505695,
+          "wear_aud": 0.5747607748091411,
+          "end_soc": 51.83631030235535,
+          "free_end_soc": 100.0,
+          "discharged_kwh": 19.15869249363804,
+          "cost_with_storage_zero_wear_aud": -5.962263707452995,
+          "cost_with_storage_configured_wear_aud": -5.387502932643853
+        },
+        "current_optimizer": {
+          "cash_aud": -2.8986750334150684,
+          "wear_aud": 0.5704620026132381,
+          "end_soc": 36.793318655309136,
+          "free_end_soc": 84.59678069094417,
+          "discharged_kwh": 19.01540008710794,
+          "cost_with_storage_zero_wear_aud": -5.31357431936774,
+          "cost_with_storage_configured_wear_aud": -4.743112316754502
+        },
+        "revised_optimizer": {
+          "cash_aud": -2.6907625386464193,
+          "wear_aud": 0.5747128369928416,
+          "end_soc": 46.80708609443099,
+          "free_end_soc": 94.96675870842932,
+          "discharged_kwh": 19.157094566428054,
+          "cost_with_storage_zero_wear_aud": -5.762907235511273,
+          "cost_with_storage_configured_wear_aud": -5.188194398518431
+        }
+      }
+    }
+  ],
+  "solar_validation": {
+    "method": "Train strictly before each held-out day Nov25-29; compare hourly profile predictions using shared historical irradiance on usable unconstrained readings. This is a profile test, not a full weather-forecast backtest.",
+    "samples": 59,
+    "old_mae_kw": 1.110544209359822,
+    "new_mae_kw": 1.0065514265654647,
+    "morning_samples": 30,
+    "old_morning_mae_kw": 0.8265891467992168,
+    "new_morning_mae_kw": 0.7923492895861604,
+    "afternoon_samples": 29,
+    "old_afternoon_mae_kw": 1.4042908258018274,
+    "new_afternoon_mae_kw": 1.2281398441302622
+  }
+}

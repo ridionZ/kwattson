@@ -17,8 +17,8 @@ Load model  (version LOAD_VERSION)
 Solar model (version SOLAR_VERSION), per system
     pv(hour) = ratio[local hour] * forecast shortwave radiation (W/m²), capped at
     the system's DC PV limit. ratio is the median observed PV/radiation over the
-    last 45 days for that hour, excluding hours where output was limited
-    (inverter at AC limit with battery full). It implicitly learns orientation,
+    last 45 days for that hour, excluding hours where output may have been
+    limited by the inverter or site export cap. It implicitly learns orientation,
     shading and losses. Without history a declared default ratio is used.
 
 Never trains on excluded periods, holidays or forecast values.
@@ -26,6 +26,7 @@ Never trains on excluded periods, holidays or forecast values.
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
 from statistics import median
@@ -36,10 +37,10 @@ from .config import Settings, stamp, utcnow
 from .ev_charging import charge_rate, planned_window, session_estimate, session_soc
 from .weather import freshness_hours
 from .db import Database, decode, encode
-from .ingest import select_intervals
+from .ingest import select_intervals, solar_limited
 
 LOAD_VERSION = 'profile-temperature-v6'
-SOLAR_VERSION = 'hourly-ratio-v4'
+SOLAR_VERSION = 'hourly-ratio-v5'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v5'
 WEATHER_PREFERRED_HOURS = 6
 WEATHER_MAX_HOURS = 24
@@ -186,42 +187,66 @@ def fit_solar(db: Database, settings: Settings, now: datetime) -> dict:
     start = now - timedelta(days=45)
     weather = _weather(db, start, now)
     excluded = db.rows('SELECT start, end FROM exclusions')
-    limited_hours = {_hour_key(datetime.fromisoformat(r['ts'])) for r in
-                     db.rows('SELECT ts FROM site_readings WHERE ts>=? AND output_limited=1', (stamp(start),))}
+    site = db.rows('SELECT ts,export_kw,output_limited FROM site_readings WHERE ts>=? AND ts<? ORDER BY ts', (stamp(start),stamp(now)))
+    site_times = [datetime.fromisoformat(r['ts']) for r in site]
+    limited_hours = {_hour_key(at) for at,r in zip(site_times,site) if r['output_limited']}
     out = {}
     for system in settings.active_systems():
         if system.pv_kwp <= 0:
             continue
         hourly = defaultdict(list)
-        for r in db.rows('SELECT ts, pv_kw, soc FROM system_readings WHERE system_id=? AND ts>=? AND pv_kw IS NOT NULL',
-                         (system.id, stamp(start))):
+        for r in db.rows('SELECT ts,pv_kw,soc,charge_kw,discharge_kw,ac_output_kw,export_kw,fault FROM system_readings '
+                         'WHERE system_id=? AND ts>=? AND ts<? AND pv_kw IS NOT NULL ORDER BY ts',
+                         (system.id, stamp(start), stamp(now))):
             at = datetime.fromisoformat(r['ts'])
             if _in(excluded, r['ts']):
                 continue
-            full = system.battery and r['soc'] is not None and r['soc'] >= system.battery.max_soc_pct - 1
-            hourly[_hour_key(at)].append((r['pv_kw'], full))
+            if r['fault']:
+                continue
+            position = bisect_right(site_times, at) - 1
+            export = r['export_kw']
+            if export is None and position >= 0 and at - site_times[position] <= timedelta(minutes=15):
+                export = site[position]['export_kw']
+            full = system.battery and (r['soc'] is None or r['soc'] >= system.battery.max_soc_pct - 1)
+            limited = solar_limited(system, r, settings.site.export_kw, export) or (full and export is None)
+            hourly[_hour_key(at)].append((at, r['pv_kw'], limited))
         ratios = defaultdict(list)
         for key, values in hourly.items():
             w = weather.get(key)
-            if not w or w['radiation'] is None or w['radiation'] < 50 or len(values) < 6 or key in limited_hours:
+            if (not w or w['radiation'] is None or w['radiation'] < 50 or len(values) < 6
+                    or datetime.fromisoformat(key) > now):
                 continue
-            if any(full for _, full in values):
-                continue  # battery full: PV may have been curtailed
-            mean_kw = sum(v for v, _ in values) / len(values)
+            limited = key in limited_hours or any(flag for _,_,flag in values)
+            if limited:
+                continue  # Delivered PV does not identify potential generation when constrained.
+            pairs = [(a, b, (b[0] - a[0]).total_seconds()) for a,b in zip(values,values[1:])
+                     if timedelta(0) < b[0] - a[0] <= timedelta(minutes=15)]
+            coverage = sum(seconds for _,_,seconds in pairs)
+            if coverage < 1800:
+                continue  # A partial burst cannot stand in for an hour's solar shape.
+            mean_kw = sum((a[1] + b[1]) / 2 * seconds for a,b,seconds in pairs) / coverage
             local_hour = (datetime.fromisoformat(key) - timedelta(minutes=30)).astimezone(zone).hour
             ratios[local_hour].append(mean_kw / w['radiation'])
-        all_ratios = [x for v in ratios.values() for x in v]
+        all_ratios = [value for observations in ratios.values() for value in observations]
         fallback = float(np.median(all_ratios)) if len(all_ratios) >= 20 else default_ratio(system)
-        upper = system.pv_kwp * 1.3 / 1000
+        # West/east arrays can have a large PV/horizontal-radiation ratio at low
+        # sun angles. Cap the predicted kW at pv_limit_kw, not the learned angle.
+        upper = system.pv_limit_kw / 50
         hours = {}
         for hour in range(24):
             values = ratios.get(hour, [])
-            if len(values) >= 5:
-                q10, q50, q90 = (float(np.clip(q, 0, upper)) for q in np.quantile(values, [0.1, 0.5, 0.9]))
-                hours[str(hour)] = dict(ratio=q50, p10=q10, p90=q90, samples=len(values), basis='learned')
+            if len(values) >= 2:
+                q10,q50,q90 = np.quantile(values,[.1,.5,.9])
+                q10,q50,q90 = (float(np.clip(value,0,upper)) for value in (q10,q50,q90))
+                hours[str(hour)] = dict(ratio=q50, p10=q10, p90=q90, samples=len(values),
+                    basis='learned' if len(values) >= 5 else 'learned (limited history)')
             else:
-                hours[str(hour)] = dict(ratio=fallback, p10=fallback * 0.7, p90=min(upper, fallback * 1.15),
-                                        samples=len(values), basis='learned (all hours)' if len(all_ratios) >= 20 else 'default')
+                nearby = [(1 / abs(other-hour), float(np.median(samples))) for other,samples in ratios.items()
+                          if 0 < abs(other-hour) <= 2 and len(samples) >= 2]
+                prior = sum(weight*value for weight,value in nearby) / sum(weight for weight,_ in nearby) if nearby else fallback
+                ratio = (sum(values) + 2*prior) / (len(values)+2) if values else prior
+                basis = 'nearby learned hours' if nearby else 'learned (all hours)' if len(all_ratios) >= 20 else 'default'
+                hours[str(hour)] = dict(ratio=ratio, p10=ratio * .7, p90=min(upper, ratio * 1.3), samples=len(values), basis=basis)
         out[system.id] = dict(hours=hours, samples=len(all_ratios), fallback=fallback)
     params = dict(version=SOLAR_VERSION, systems=out)
     db.execute('INSERT OR REPLACE INTO model_params VALUES(?,?,?,?)', ('solar', SOLAR_VERSION, stamp(now), encode(params)))

@@ -18,12 +18,14 @@ power-based estimate for that metric. Gaps over 15 minutes remain uncovered.
 - Power-based estimates use the trapezoid rule in half-hour **intervals**. Segments longer than
   15 minutes are not integrated (gap). Every new reading recomputes the affected slots from the
   stored readings, so late/out-of-order data can't double count.
-- `output_limited` marks readings where a DC-coupled inverter was at ≥97% of its AC limit with PV
-  present — PV may have been curtailed, so these hours are excluded from solar model training.
+- `output_limited` marks PV readings at ≥97% of inverter AC output, or at the site export cap
+  without battery charging headroom. Possible curtailed hours are excluded from solar training.
+  Historical training also checks raw readings against the current limits; missing export evidence
+  with a full battery is treated conservatively. No missing solar generation is invented.
 - EV charging power is taken from the vehicle plugin, or estimated (charger kW) when the car reports
   charging at home (`ev_estimated=1`). It is subtracted from load to learn *house* load.
 
-## 2. Forecast (`forecast.py`, version `profile-temperature-v3+hourly-ratio-v3+ev-session-v3`)
+## 2. Forecast (`forecast.py`, version `profile-temperature-v6+hourly-ratio-v5+ev-session-v5`)
 Weather-enabled plans use forecasts fetched within 24 hours. Within that limit, records older than six hours get a conservative blend of higher load and lower solar. Missing or older hourly records use the fallback. Early accuracy uses the same error calculation as the final daily evaluation, counting only finished half-hours with at least 25 minutes of measurements. The comparison charts use those same complete slots and show delivered solar even when output was limited. Electricity use includes the EV. Battery percentage pairs the original plan’s end-of-slot projection with the recorded site battery level, including in monitoring mode.
 
 **House load**, per half-hour slot:
@@ -41,8 +43,15 @@ Weather-enabled plans use forecasts fetched within 24 hours. Within that limit, 
 **Solar**, per system and hour:
 `pv = ratio[local hour] × shortwave radiation (W/m²)`, capped at the system's `pv_dc_max_kw`.
 - `ratio` = median of observed PV/radiation for that hour over 45 days, excluding hours with limited
-  output or a full battery. It absorbs orientation, tilt, shading and losses without asking for them.
-  <5 samples → all-hours median (≥20 samples) → default `pv_kwp × 0.85 / 1000`.
+  output. A full battery alone does not disqualify a reading: solar below both the inverter and
+  export limits is still useful. This learns orientation, tilt, shading and losses without entry.
+  Two complete historical hours on different days can establish an hourly profile; fewer than five
+  are labelled limited history. Sparse hours blend their sample with inverse-distance-weighted
+  neighbouring learned hours (within two hours), then the all-hours median (≥20 samples), then
+  default `pv_kwp × 0.85 / 1000`. Future/incomplete hours and faults are excluded. Hourly power uses
+  time-weighted trapezoids, at least six readings and 30 minutes of coverage, with no gap >15 minutes.
+- The ratio itself is not capped to a generic panel orientation: west-facing arrays can have a high
+  PV/horizontal-radiation ratio late in the day. The final kW forecast retains the physical PV cap.
 - p10 = 10th percentile ratio, further reduced by cloud cover; p90 = 90th percentile.
 - Without usable weather (>24 h old or missing) a cautious clear-sky shape at 45% of nameplate is used.
 - **Important:** PV is *not* capped at the inverter's AC rating. A hybrid inverter can put DC PV
@@ -172,9 +181,17 @@ partial, then half-hours). See the module docstring for the full constraint list
   stored energy at the end. Terminal value = `terminal_value_factor` × 20th-percentile import price
   over the final 24 h × discharge efficiency (low enough not to cause grid charging for it, high
   enough not to dump the battery at the horizon end).
-- Tie-breakers: tiny cost on curtailment and grid charging; tiny reward for stored energy decaying
-  with lead time (≤0.5c/kWh/day), so among equal plans it charges sooner (more robust to forecast
-  error) but never at the expense of real price differences.
+- `wear_cents_per_kwh` is an owner-configurable economic allowance on discharged AC energy
+  (default 3 cents/kWh), not measured degradation, a chemistry-specific lifetime model, or a
+  replacement deadline. Charging is not counted again. It does not model calendar ageing,
+  temperature, depth of discharge or state-of-charge stress. Comparisons should show electricity
+  cash, ending stored energy and this assumed wear separately, with sensitivity to zero wear.
+- Planner v1.13 first solves the financial objective without artificial curtailment or grid-charge
+  penalties. A second solve prefers earlier stored energy, weighted by elapsed hours and decaying
+  with lead time, constrained to the first verified monetary result plus $0.00001 numerical tolerance.
+  Both solves share the ten-second budget. If the second solve has no verified feasible solution,
+  the financial solution is retained. Clipping avoidance matters only through actual financial value;
+  equally profitable free charging fills earlier, without trading export income for early fullness.
 - The solution is checked against all bounds/constraints before use; otherwise the **self-use
   simulation** is stored as a fallback (and automatic control is blocked).
 

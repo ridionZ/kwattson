@@ -65,12 +65,16 @@ two load fields and cannot be replayed exactly without additional evidence; do n
 the centre load or infer deliberately planned EV demand from total EV demand.
 **evaluations** — `metrics` JSON: samples, house/solar MAE and bias (kWh per half-hour), totals,
 `band_coverage` (share of actuals inside p10–p90), and alternate model MAEs when available.
-**model_params** — latest fitted parameters (`load`, `solar`), JSON.
+**model_params** — latest fitted parameters (`load`, `solar`), JSON. Solar v5 hourly `basis` distinguishes
+learned, limited-history, nearby learned hours, all-hours and default profiles; `samples` counts usable
+historical hours. Full-battery readings remain usable when neither inverter nor site export is limited.
 
 ## Decisions and control
 **decisions** — one per planner run: `version`, `forecast_id`, `mode`, `tariff_id`, `input_hash`
 (SHA-256 of inputs), `inputs` (JSON: settings, initial battery energy, overrides, allowance use),
 `summary` (JSON: solver status, plan vs baseline cash, modelled saving, curtailment, action, reason).
+Planner v1.13 adds `financial_objective_aud` (including wear and efficiency-adjusted terminal energy),
+`early_fill_applied` and `economic_tolerance_aud` for the financially bounded early-charge tie-break.
 Recent candidates are retained for comparison. `summary.adopted` identifies plans chosen for use;
 `summary.adoption` records the reason, changed battery/grid energy, modelled cost change,
 changed schedule minutes and expected_gain_aud from replaying both schedules. `meta.active_plan` records the adopted decision ID, last
