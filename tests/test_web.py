@@ -296,7 +296,9 @@ def test_climate_api_preserves_charge_plan_and_verifies_new_status(tmp_path, mon
     assert response.status_code == 200, response.text
     assert response.json()['status'] == 'pending'
     assert db.one('SELECT cancelled_at FROM overrides WHERE id=?', (session,))['cancelled_at'] is None
-    device.read_climate.return_value = VehicleClimate(now + timedelta(seconds=1), True, True, 'on')
+    # This observation follows the start receipt. Login/request processing can
+    # take more than a second on CI, so a timestamp based on pre-login time is stale.
+    device.read_climate.return_value = VehicleClimate(utcnow(), True, True, 'on')
     response = client.post('/api/vehicles/car/climate/refresh', headers=headers)
     assert response.status_code == 200, response.text
     assert db.one('SELECT status FROM commands')['status'] == 'verified'
