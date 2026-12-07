@@ -96,7 +96,8 @@ class BatteryCommand:
     """A vendor-neutral instruction for one system for a short window.
 
     - self_use: normal operation (PV → home → battery → grid).
-    - force_charge: charge to ``target_soc`` at up to ``power_kw``, from grid if needed.
+    - force_charge: charge to ``target_soc`` with grid AC input up to ``power_kw``.
+      Available PV may charge additionally, within the battery's total charge limit.
     - force_discharge: discharge at ``power_kw`` (exporting surplus) down to ``target_soc``.
     - hold: do not discharge the battery; PV may still charge it.
     - export_priority: PV serves home then grid first; the battery only takes the

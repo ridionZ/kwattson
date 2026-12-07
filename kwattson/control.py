@@ -27,13 +27,59 @@ COMMAND_MINUTES = 20
 RELEASE_RETRY = timedelta(seconds=30)
 CONTROL_RETRY = timedelta(minutes=1)
 READ_BACK_GRACE = timedelta(minutes=10)
-SCHEDULE_FORMAT = 2
+SCHEDULE_FORMAT = 3
 
 
 def commissioning_hash(settings: Settings) -> str:
     """Physical and plugin settings that, if changed, require re-commissioning."""
     relevant = [s.model_dump() for s in settings.systems if s.controllable]
     return hashlib.sha256(encode(relevant).encode()).hexdigest()
+
+
+def current_status(db, settings, decision, now, guards, recovery=None):
+    """Separate current command evidence, the current plan step and measured behaviour."""
+    step = None
+    if decision:
+        step = db.one('SELECT ts,hours,action,reason,import_kwh,buy_rate FROM decision_intervals '
+                      'WHERE decision_id=? AND ts<=? ORDER BY ts DESC LIMIT 1', (decision['id'], stamp(now)))
+        if step and datetime.fromisoformat(step['ts']) + timedelta(hours=step['hours']) <= now:
+            step = None
+    active = [value for value in db.meta('control_active', {}).values()
+              if datetime.fromisoformat(value['start']) <= now < datetime.fromisoformat(value['end'])]
+    manual = any(datetime.fromisoformat(value['start']) <= now < datetime.fromisoformat(value['end'])
+                 for value in db.meta(battery_manual.KEY, {}).values())
+    blocked = recovery or guards or db.meta('control_release_pending')
+    modes = {value['mode'] for value in active}
+    mode = (next(iter(modes)) if len(modes) == 1 else 'mixed') if modes and not blocked else None
+    if blocked and (settings.mode == 'automatic' or manual):
+        phase, reason = 'paused', (recovery or {}).get('reason') or (guards[0] if guards else 'Waiting for confirmed inverter release.')
+    elif active and mode and (settings.mode == 'automatic' or manual):
+        phase, reason = 'confirmed', 'Following the last confirmed battery command.'
+    elif settings.mode != 'automatic' and not manual:
+        phase, reason = 'monitor', 'Automatic battery control is off. Readings continue; the inverter mode is not confirmed by kWattson.'
+    else:
+        phase, reason = 'pending', 'Waiting for a confirmed current battery command.'
+    site = db.latest_site()
+    measured_grid_charge = None
+    evidence_complete = bool(site)
+    freshness = timedelta(seconds=max(600, settings.site.poll_seconds * 2))
+    for system in settings.active_systems():
+        keys = (['pv_kw'] if system.pv_kwp > 0 else []) + (['charge_kw', 'discharge_kw'] if system.battery else [])
+        reading = (site.get('systems', {}) if site else {}).get(system.id) or {}
+        if keys and (not reading.get('ts') or not reading.get('time_verified')
+                     or not timedelta(0) <= now - datetime.fromisoformat(reading['ts']) <= freshness
+                     or any(reading.get(key) is None for key in keys)):
+            evidence_complete = False
+    if (evidence_complete and site['time_verified'] and not site['fault']
+            and timedelta(0) <= now - datetime.fromisoformat(site['ts']) <= freshness
+            and all(site.get(key) is not None for key in ('import_kw', 'charge_kw', 'solar_kw', 'discharge_kw'))):
+        # A conservative lower bound: charging above all PV and battery discharge
+        # must include grid energy. Do not infer inverter mode from an unknown reading.
+        measured_grid_charge = min(site['import_kw'], max(0, site['charge_kw'] - site['solar_kw'] - site['discharge_kw']))
+    return dict(phase=phase, mode=mode if phase == 'confirmed' else None, reason=reason,
+                plan_action=step['action'] if step else None, plan_reason=step['reason'] if step else None,
+                planned_import_kw=step['import_kwh'] / step['hours'] if step else None,
+                measured_grid_charge_kw=measured_grid_charge, measured_at=site['ts'] if site else None)
 
 
 class Controller:
@@ -201,7 +247,7 @@ class Controller:
                 if results[system.id]['status'] in ('failed', 'unverified'):
                     break
                 continue
-            command = (systems.get(system.id) or {}).get('command') or {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
+            command = schedules.bounded_action({**row, 'systems': systems}, system.id)
             results[system.id] = await self.send(settings, system, command, decision['id'], now, row['reason'], step_start, step_end, retry_now=retry_now)
             if results[system.id]['status'] in ('failed', 'unverified') or self.db.meta('control_release_pending'):
                 break

@@ -48,7 +48,7 @@ from .dispatch import overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.13'
+VERSION = 'milp-dc-coupled-v1.14'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -229,7 +229,7 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float], *, p
             eta = math.sqrt(b.round_trip_efficiency)
             target = min(b.max_soc_pct, action.get('target_soc') or b.max_soc_pct)
             charge = max(0, min((target / 100 * b.capacity_kwh - soc[s.id]) / eta,
-                                min(b.charge_kw, action['power_kw']) * h - d['pv_bat'], s.ac_kw * h,
+                                b.charge_kw * h - d['pv_bat'], action['power_kw'] * h, s.ac_kw * h,
                                 settings.site.grid_import_kw * h - imp + exp))
             soc[s.id] += charge * eta
             imp += charge
@@ -424,6 +424,16 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
     intervals = []
     if x is not None:
         x = np.maximum(x, 0)
+        # The AC bus permits an equivalent PV -> AC -> battery circulation.
+        # Canonicalise it to direct PV charging before deriving hardware commands.
+        # SOC, net meter flows and every monetary term remain unchanged.
+        for v in idx:
+            for sv in v['sys'].values():
+                if 'grid_bat' in sv:
+                    transfer = min(x[sv['pv_ac']], x[sv['grid_bat']])
+                    x[sv['pv_ac']] -= transfer
+                    x[sv['grid_bat']] -= transfer
+                    x[sv['pv_bat']] += transfer
         for p, price, v, base, night in zip(points, prices, idx, baseline, overnight):
             imp = float(sum(x[j] for j in v['imp']))
             exp = float(sum(x[j] for j in v['exp']))
@@ -524,6 +534,8 @@ def label_actions(settings: Settings, intervals: list[dict]):
     for i, r in enumerate(intervals):
         h = r['p']['hours']
         commands = {}
+        ac_charge = sum(d['grid_bat'] for d in r['systems'].values())
+        grid_share = min(1.0, max(0.0, r['imp']) / ac_charge) if ac_charge > EPS else 0.0
         pv_to_grid = sum(d['pv_ac'] for d in r['systems'].values())
         battery_export = r['exp'] > 0.05 * h and r['exp'] > pv_to_grid - r['p']['load_kwh'] + 0.05 * h
         for s in systems:
@@ -532,7 +544,8 @@ def label_actions(settings: Settings, intervals: list[dict]):
                 continue
             b = s.battery
             room = b.capacity_kwh * b.max_soc_pct / 100 - d['soc_kwh']
-            if d['grid_bat'] > 0.1 * h:
+            grid_charge = d['grid_bat'] * grid_share
+            if grid_charge > 0.1 * h:
                 mode = 'force_charge'
             elif d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None:
                 mode = 'force_discharge'
@@ -542,7 +555,11 @@ def label_actions(settings: Settings, intervals: list[dict]):
                 mode = 'hold'
             else:
                 mode = 'self_use'
-            power = (d['pv_bat'] + d['grid_bat']) / h if mode == 'force_charge' else d['dis'] / h if mode == 'force_discharge' else 0.0
+            # ForceCharge limits AC grid input. PV charging is additional and
+            # must not be added to the inverter's grid-import allowance.
+            power = grid_charge / h if mode == 'force_charge' else d['dis'] / h if mode == 'force_discharge' else 0.0
+            if mode == 'force_charge':
+                power = math.floor(power * 100 + EPS) / 100
             target = round(d['soc_pct'], 1)
             if mode == 'force_discharge':
                 target = max(target, math.ceil(d['export_floor_pct'] * 10 - EPS) / 10)

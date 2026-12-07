@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .. import __version__, advice, battery_manual, ev_charging, ev_schedule, exports, forecast, home_charging, outcomes, vehicle_climate, vehicle_timer, weather
 from ..devices import DEMO_PLUGINS, check_demo_plugin
 from ..config import EnergySystem, Vehicle, Settings, stamp, utcnow
-from ..control import commissioning_hash
+from ..control import commissioning_hash, current_status
 from ..db import decode, encode
 from ..ingest import select_intervals
 from ..notifications import EVENTS, check_template
@@ -347,6 +347,8 @@ async def status(request: Request):
     now = utcnow()
     decision = engine.latest_decision()
     site = db.latest_site()
+    control_guards = engine.controller.guards(settings, now) + engine.controller.recovery_reasons(now)
+    manual_guards = engine.controller.guards(settings.model_copy(update={'mode': 'automatic'}), now) + engine.controller.recovery_reasons(now)
     systems = []
     for s in settings.systems:
         latest = db.latest_system(s.id)
@@ -387,13 +389,16 @@ async def status(request: Request):
         money['projected_today'] = outcomes.projected_today(db, settings, now, decision, money.get('today'))
     return {
         'mode': settings.mode, 'server_time': stamp(now), 'timezone': settings.site.timezone, 'site_name': settings.site.name,
-        'manual_control_guards': engine.controller.guards(settings.model_copy(update={'mode': 'automatic'})) + engine.controller.recovery_reasons(now),
+        'manual_control_guards': manual_guards,
         'grid_export_limit_kw': settings.site.export_kw,
         'tariff': rate_at(settings.tariffs, now, settings.zone),
         'pending_tariffs': [dict(id=p.id, name=p.name, retailer=p.retailer) for p in pending_plans(settings.tariffs)],
         'site': site, 'systems': systems, 'vehicles': vehicles,
         'decision': {k: decision[k] for k in ('id', 'created_at', 'summary')} if decision else None,
-        'guards': engine.controller.guards(settings, now) + engine.controller.recovery_reasons(now),
+        'guards': control_guards,
+        'current_control': current_status(db, settings, decision, now,
+                                         manual_guards if db.meta(battery_manual.KEY) else control_guards,
+                                         engine.controller.recovery_status()),
         'control_commissioned': engine.controller.commissioned(settings), 'control_active': db.meta('control_active', {}),
         'control_retry': engine.controller.recovery_status(),
         'heartbeat': db.meta('worker_heartbeat'), 'advice': engine.advice(), 'today': today,

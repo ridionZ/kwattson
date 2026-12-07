@@ -533,7 +533,12 @@ def _same_group(sent: dict, got: dict) -> bool:
         required.update(('fdSoc', 'fdPwr'))
     elif sent['workMode'] == 'ForceCharge':
         required.update(('maxSoc', 'fdPwr'))
-    return all(_same_number(extra.get(k), sent['extraParam'][k]) for k in required | (extra.keys() & sent['extraParam'].keys()))
+    # Firmware normalises inactive fields after the initial read-back (e.g.
+    # fdSoc becomes 100 during ForceCharge). Compare the limits that execute in
+    # this mode, while retaining strict power, reserve and active cutoff checks.
+    if 'maxSoc' in extra and 'maxSoc' in sent['extraParam']:
+        required.add('maxSoc')
+    return all(_same_number(extra.get(k), sent['extraParam'][k]) for k in required)
 
 
 def _diagnostic_groups(groups):

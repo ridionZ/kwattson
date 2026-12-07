@@ -98,6 +98,19 @@ def test_free_period_solar_export_is_dispatched_as_export_priority(settings):
     assert '5.0c' in row['reason']
 
 
+def test_zero_import_ac_solar_circulation_never_becomes_force_charge(settings):
+    # Anonymised flow from the paid-import incident: net export 2.5 kWh,
+    # no planned import, yet the old conversion emitted ForceCharge at 4.39 kW.
+    p={**sunny_points(START)[0],'load_kwh':.4918428839412832}
+    row=dict(p=p,price={'buy':.26906,'sell':.05},imp=0,exp=2.5,
+        systems={'main':dict(pv_ac=4.95,pv_bat=.237907599661086,grid_bat=1.958157116058717,
+                            dis=0,curt=0,soc_kwh=17.655896344821375,soc_pct=42.108)},
+        base={'soc':{'main':17.655896344821375},'curtailed':0})
+    optimizer.label_actions(settings,[row])
+    assert row['commands']['main']['mode']=='export_priority'
+    assert row['commands']['main']['power_kw']==0
+
+
 def test_current_partial_free_window_counts_measured_usage_and_gaps(db, settings):
     from kwattson.config import stamp
     s = solarmax(settings)

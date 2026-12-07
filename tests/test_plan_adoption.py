@@ -18,6 +18,7 @@ def rows(settings, charge_start=11, charge_end=14, power=4):
         charge = charge_start <= at.hour + at.minute / 60 < charge_end
         result.append(dict(ts=stamp(at), hours=0.5, cost=0, buy_rate=0 if charge else 0.3, sell_rate=0.05,
                            grid_to_battery_kwh=power / 2 if charge else 0, discharge_kwh=0, reason='synthetic',
+                           import_kwh=power / 2 if charge else 0,
                            systems={system.id: {'command': {'mode': 'force_charge' if charge else 'self_use',
                                                             'power_kw': power if charge else 0, 'target_soc': 80}}}))
     return result
@@ -63,6 +64,20 @@ def test_daily_schedule_merges_charge_window_and_preserves_tariff_end(settings):
     assert charges[0].end.astimezone(ZONE).hour == 14
     assert expiry.astimezone(ZONE).hour == 0
     assert commands[-1].end.astimezone(ZONE).strftime('%H:%M') == '23:59'
+
+
+def test_legacy_zero_import_plan_cannot_create_grid_charge_schedule(settings):
+    source=rows(settings)
+    for row in source:row['import_kwh']=0
+    commands,_=schedules.build(settings,settings.systems[0],source,NOW)
+    assert all(c.mode!='force_charge' for c in commands)
+
+
+def test_multiple_batteries_share_the_net_import_budget():
+    row={'hours':.5,'import_kwh':1,'systems':{
+        'a':{'command':{'mode':'force_charge','power_kw':4}},
+        'b':{'command':{'mode':'force_charge','power_kw':4}}}}
+    assert sum(schedules.bounded_action(row,sid)['power_kw'] for sid in ('a','b'))==2
 
 
 def test_daily_schedule_does_not_lose_hold_or_discharge_cutoff(settings):

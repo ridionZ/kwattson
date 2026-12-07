@@ -195,6 +195,14 @@ partial, then half-hours). See the module docstring for the full constraint list
 - The solution is checked against all bounds/constraints before use; otherwise the **self-use
   simulation** is stored as a fallback (and automatic control is blocked).
 
+Planner v1.14 canonicalises equivalent PV-to-AC-to-battery flows into direct PV charging before
+deriving commands. This leaves SOC, net import/export and the financial objective unchanged, but
+prevents an AC-battery variable from authorising grid charging in a zero-import interval.
+ForceCharge power is the allowed AC grid input, with PV additional within the total battery charge
+limit. Power is allocated across batteries within the forecast net import budget. Native schedules
+and short-command dispatch independently reject grid charging without a positive import budget;
+owner-selected temporary overrides remain explicit permissions to use grid power.
+
 Planner v1.12 removes the former import-price-sign restrictions on export dispatch, and accounts for
 wear per battery rather than using the mean wear price across differently sized systems. This is
 tariff-independent; no CovaU-specific charging time or feed-in price is embedded in the policy.
@@ -269,6 +277,9 @@ the range, the configured inverter AC rating is the fallback. An invalid adverti
 prevents the write. This avoids acknowledged but unapplied commands when the DC charging
 limit exceeds the scheduler's AC limit. The command result records the applied group and
 the scheduler power limit; enabled-schedule read-back and telemetry checks still apply.
+Verification compares mode-relevant limits: reserve, ForceCharge maxSoc/input power, and
+ForceDischarge fdSoc/output power. Firmware may normalise the inactive ForceCharge fdSoc to 100;
+this must not cause repeated release/reinstallation, while changes to active limits still fail.
 
 Native v3 programs omit ordinary self-use filler only after reading the inverter's default WorkMode
 and global SOC settings. If the mode is already SelfUse, applying a program synchronises and reads
@@ -321,6 +332,12 @@ formats once, independently of whether a new energy plan has been adopted.
 
 History defaults to adopted decisions and six-hour checkpoints. Full detail follows the
 storage profile selected under Settings → Data & privacy.
+
+The overview uses current command evidence and the interval covering now, rather than the initial
+action saved when a plan was adopted. Monitor, pending and paused control never claim confirmed
+self-use. Fresh measured battery charging above all PV/discharge power supplies a conservative
+grid-charging indicator, timestamped and separate from the forecast; missing/stale readings do not
+invent device state.
 
 | Retained detail | Diagnostic (default) | Compact |
 |---|---:|---:|
