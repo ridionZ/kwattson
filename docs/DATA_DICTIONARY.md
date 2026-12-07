@@ -75,6 +75,8 @@ historical hours. Full-battery readings remain usable when neither inverter nor 
 `summary` (JSON: solver status, plan vs baseline cash, modelled saving, curtailment, action, reason).
 Planner v1.13 adds `financial_objective_aud` (including wear and efficiency-adjusted terminal energy),
 `early_fill_applied` and `economic_tolerance_aud` for the financially bounded early-charge tie-break.
+Planner v1.14 canonicalises direct PV charging before storing system flows and deriving commands.
+ForceCharge command `power_kw` caps AC grid input, rather than total PV-plus-grid battery input.
 Recent candidates are retained for comparison. `summary.adopted` identifies plans chosen for use;
 `summary.adoption` records the reason, changed battery/grid energy, modelled cost change,
 changed schedule minutes and expected_gain_aud from replaying both schedules. `meta.active_plan` records the adopted decision ID, last
@@ -93,6 +95,9 @@ day's confirmed program and last read-only verification time; release removes it
 a one-time schedule-format upgrade. Read-back failures distinguish `read_back_unavailable` from
 a confirmed mismatch. `meta.control_incident` holds an incident ID, start/last-failure timestamps,
 reason and `healthy_since` to deduplicate unresolved control alerts across retries.
+`/api/status.current_control` separates `phase`/confirmed `mode` from the current `plan_action`,
+`plan_reason` and `planned_import_kw`. `measured_grid_charge_kw` is a conservative lower bound from
+fresh site power readings, with `measured_at`; null means it cannot be inferred, not zero use.
 `manual_<mode>` actions record temporary battery requests and any overlaid daily program.
 `meta.battery_manual` holds per-system start/end, mode, power, protected targets, command ID and
 verification state. It is cleared on expiry, cancellation or owner stop. `program_expires` identifies

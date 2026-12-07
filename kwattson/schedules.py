@@ -5,6 +5,19 @@ from .config import stamp
 from .plugins.base import BatteryCommand
 
 
+def bounded_action(row, system_id):
+    """Automatic grid-charge power cannot exceed the interval's net import budget."""
+    systems = row.get('systems') or {}
+    action = (systems.get(system_id) or {}).get('command') or {'mode': 'self_use', 'power_kw': 0}
+    if action['mode'] != 'force_charge':
+        return action
+    budget = max(0, row.get('import_kwh') or 0) / row['hours']
+    total = sum(max(0, (data.get('command') or {}).get('power_kw') or 0) for data in systems.values()
+                if (data.get('command') or {}).get('mode') == 'force_charge')
+    power = (action.get('power_kw') or 0) * min(1, budget / total) if total > 0 else 0
+    return {**action, 'power_kw': power} if power > .1 else {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
+
+
 def build(settings, system, rows, now, live_soc=None, *, merge=True):
     end = (now.astimezone(settings.zone) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     # Recurring schedulers express midnight as 23:59; leave that final minute to self-use.
@@ -18,7 +31,7 @@ def build(settings, system, rows, now, live_soc=None, *, merge=True):
         if stop <= start:
             continue
         data = row['systems'].get(system.id) or {}
-        action = data.get('command') or {'mode': 'self_use', 'power_kw': 0}
+        action = bounded_action(row, system.id)
         target = action.get('target_soc')
         minimum = target if action['mode'] == 'hold' else data.get('export_floor_pct') if action['mode'] == 'force_discharge' else None
         if action['mode'] == 'hold' and minimum is not None and start <= now < stop and live_soc is not None:

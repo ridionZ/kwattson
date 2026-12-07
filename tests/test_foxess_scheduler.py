@@ -414,3 +414,12 @@ def test_schedule_read_outage_is_distinct_from_a_confirmed_mismatch(monkeypatch)
     monkeypatch.setattr(fox, '_request', mismatched)
     result = asyncio.run(fox.verify_schedule([command]))
     assert not result.verified and not result.detail['read_back_unavailable']
+
+
+@pytest.mark.parametrize('field,value,expected', [('fdSoc',100,True),('maxSoc',100,False),('fdPwr',8000,False),('minSocOnGrid',10,False)])
+def test_force_charge_ignores_only_inactive_firmware_normalisation(field,value,expected):
+    from copy import deepcopy
+    sent=dict(startHour=10,startMinute=0,endHour=10,endMinute=30,workMode='ForceCharge',
+              extraParam={'minSocOnGrid':15,'maxSoc':43,'fdPwr':4390,'fdSoc':15})
+    got=deepcopy(sent);got['extraParam'][field]=value
+    assert foxess._same_group(sent,got) is expected

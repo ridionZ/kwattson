@@ -151,7 +151,7 @@ async def release(self) -> CommandResult: ...
 | mode | meaning |
 |---|---|
 | `self_use` | device's normal mode (the core calls `release()` instead of sending this) |
-| `force_charge` | charge towards `target_soc` at up to `power_kw`, from grid if needed |
+| `force_charge` | charge towards `target_soc` with AC grid input capped at `power_kw`; PV is additional within the battery charge limit |
 | `force_discharge` | discharge at `power_kw` (exporting) down to `target_soc` |
 | `hold` | don't discharge (keep at least `min_soc`); PV may still charge |
 | `export_priority` | PV serves home then grid first; battery only takes what can't be exported (keeps headroom for clipped DC PV) |

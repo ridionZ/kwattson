@@ -268,7 +268,9 @@ def test_timed_battery_modes_use_commissioned_controller(tmp_path, monkeypatch, 
 
 
 def test_climate_api_preserves_charge_plan_and_verifies_new_status(tmp_path, monkeypatch):
-    from datetime import timedelta
+    from datetime import datetime, timedelta
+    from kwattson import vehicle_climate
+    from kwattson.web import api
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from kwattson.config import Vehicle, utcnow
@@ -296,7 +298,12 @@ def test_climate_api_preserves_charge_plan_and_verifies_new_status(tmp_path, mon
     assert response.status_code == 200, response.text
     assert response.json()['status'] == 'pending'
     assert db.one('SELECT cancelled_at FROM overrides WHERE id=?', (session,))['cancelled_at'] is None
-    device.read_climate.return_value = VehicleClimate(now + timedelta(seconds=1), True, True, 'on')
+    # Stored timestamps have second precision. Advance the simulated clock from
+    # the actual receipt, independently of login latency or test execution speed.
+    observed_at = datetime.fromisoformat(db.meta(vehicle_climate.KEY)['car']['request']['requested_at']) + timedelta(seconds=1)
+    monkeypatch.setattr(api, 'utcnow', lambda: observed_at)
+    monkeypatch.setattr(vehicle_climate, 'utcnow', lambda: observed_at)
+    device.read_climate.return_value = VehicleClimate(observed_at, True, True, 'on')
     response = client.post('/api/vehicles/car/climate/refresh', headers=headers)
     assert response.status_code == 200, response.text
     assert db.one('SELECT status FROM commands')['status'] == 'verified'

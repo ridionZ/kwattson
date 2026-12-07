@@ -8,7 +8,7 @@ import type { SvgIconComponent } from '@mui/icons-material';
 
 export const ACTIONS: Record<string, { label: string; help: string; Icon: SvgIconComponent }> = {
   self_use: { label: 'Self-use', help: 'Solar to the home first, then the battery, then the grid.', Icon: HomeRounded },
-  force_charge: { label: 'Charge from grid', help: 'The battery charges from the grid while power is cheap or free.', Icon: BatteryChargingFullRounded },
+  force_charge: { label: 'Charge from grid', help: 'Grid power is allowed to charge the battery alongside available solar. The current import tariff applies.', Icon: BatteryChargingFullRounded },
   force_discharge: { label: 'Export from battery', help: 'The battery powers the home and sells to the grid.', Icon: NorthEastRounded },
   export_priority: { label: 'Solar to grid first', help: 'Solar goes to the grid first, keeping battery room for later.', Icon: WbSunnyRounded },
   hold: { label: 'Hold battery', help: 'Keep the battery at its current level.', Icon: PauseCircleRounded },

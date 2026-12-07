@@ -97,3 +97,43 @@ def test_failed_early_fill_solve_retains_verified_financial_solution(db,settings
     result=run(db,settings,points([(0,0),(0,0),(0,0),(0,4)]),2)
     assert not result['summary']['early_fill_applied']
     assert result['summary']['financial_objective_aud'] is not None
+
+
+def test_solar_charging_does_not_authorise_paid_grid_import(db,settings):
+    settings=setup(settings,capacity=40,charge=10.9,export=5)
+    # Plenty of PV, a partly empty battery and a binding export cap used to
+    # produce an equivalent AC circulation and an unsafe ForceCharge command.
+    source=points([(10,1),(10,1),(10,1)])
+    result=run(db,settings,source,15)
+    for row in result['intervals']:
+        assert row['import_kwh'] < .0001
+        assert row['grid_charge_kwh'] < .0001
+        assert row['commands']['main']['mode'] != 'force_charge'
+        assert row['charge_kwh'] > 0
+
+
+def test_force_charge_power_is_grid_input_not_grid_plus_solar(db,settings):
+    settings=setup(settings,export=0)
+    settings.site.grid_import_kw=2
+    result=run(db,settings,points([(2,0),(0,4)]),0)
+    charge=result['intervals'][0]
+    assert charge['commands']['main']['mode']=='force_charge'
+    assert charge['systems']['main']['pv_bat'] > 0
+    assert charge['commands']['main']['power_kw'] <= charge['import_kwh']/charge['hours'] + .001
+    assert charge['commands']['main']['power_kw'] < charge['charge_kwh']/charge['hours']
+    source=optimizer.split_points(settings,points([(2,0),(0,4)]))
+    replay=optimizer.self_use(settings,source,optimizer.price_points(settings,source),{'main':0},
+                              programs=[r['commands'] for r in result['intervals']])
+    assert replay[0]['import_kwh'] <= charge['import_kwh']+.01
+
+
+def test_paid_import_is_still_allowed_when_it_is_financially_required(db,settings):
+    from kwattson.tariffs import Period,TariffPlan
+    settings=setup(settings,export=0)
+    settings.tariffs=[TariffPlan(id='test',name='Paid arbitrage',supply_daily=1,periods=[
+        Period(name='cheap',start='11:00',end='12:00',import_rate=.1,export_rate=0),
+        Period(name='peak',start='00:00',end='24:00',import_rate=.5,export_rate=0)])]
+    result=run(db,settings,points([(0,0),(0,4)]),0)
+    first=result['intervals'][0]
+    assert first['commands']['main']['mode']=='force_charge'
+    assert first['import_kwh']>3.9

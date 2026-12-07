@@ -179,7 +179,9 @@ function RightNow({ st, now }: { st: any; now: number }) {
   const d = st.decision;
   const s = d?.summary;
   const manual = (st.systems ?? []).filter((system: any) => system.manual_mode);
-  const mode = manual.length === 1 ? manual[0].manual_mode.mode : s?.action;
+  const current = st.current_control;
+  const measuredCharge = (current?.measured_grid_charge_kw ?? 0) > .15;
+  const mode = measuredCharge ? 'force_charge' : current?.mode;
   const a = action(mode);
   const color = (actions as Record<string, string>)[mode] ?? actions.self_use;
   const t = st.tariff;
@@ -190,16 +192,24 @@ function RightNow({ st, now }: { st: any; now: number }) {
     }}>
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={{ xs: 2, sm: 3 }} sx={{ alignItems: { sm: 'center' } }}>
         <Stack direction="row" spacing={2} sx={{ flex: 1, minWidth: 0, alignItems: 'flex-start' }}>
-          <Box aria-hidden sx={{ width: 56, height: 56, borderRadius: 4, display: 'grid', placeItems: 'center', flexShrink: 0, bgcolor: color, color: s?.action === 'export_priority' || (dark && s?.action !== 'self_use') ? '#0E2A47' : '#fff' }}>
+          <Box aria-hidden sx={{ width: 56, height: 56, borderRadius: 4, display: 'grid', placeItems: 'center', flexShrink: 0, bgcolor: color, color: mode === 'export_priority' || (dark && mode !== 'self_use') ? '#0E2A47' : '#fff' }}>
             <a.Icon sx={{ fontSize: 30 }} />
           </Box>
           <Box sx={{ minWidth: 0 }}>
             <Typography id="now-title" variant="overline" component="h2" color="text.secondary" sx={{ display: 'block', lineHeight: 1.6 }}>Right now</Typography>
-            <Typography variant="h5" component="p" sx={{ fontSize: { xs: '1.25rem', sm: '1.5rem' } }}>{manual.length > 1 ? 'Temporary battery modes' : manual.length && !manual[0].manual_mode.confirmed ? 'Waiting for mode confirmation' : d ? a.label : 'No plan yet'}</Typography>
+            <Typography variant="h5" component="p" sx={{ fontSize: { xs: '1.25rem', sm: '1.5rem' } }}>{measuredCharge ? 'Grid charging detected'
+              : current?.phase === 'monitor' ? 'Automatic battery control off'
+              : current?.phase === 'paused' ? 'Battery control paused'
+              : current?.phase === 'confirmed' ? manual.length > 1 ? 'Temporary battery modes' : mode === 'mixed' ? 'Multiple battery modes' : a.label
+              : d ? 'Waiting for device confirmation' : 'No plan yet'}</Typography>
             <Typography variant="body2" sx={{ mt: 0.5, color: 'text.secondary' }}>
-              {manual.length ? manual.map((system: any) => `${system.name}: ${action(system.manual_mode.mode).label} until ${f.when(system.manual_mode.end)}.`).join(' ')
-                : d ? s.reason : 'The planner runs every few minutes once readings arrive.'}
+              {measuredCharge ? `The battery is taking grid power in the reading from ${f.time(current.measured_at)}. ` : ''}
+              {manual.length ? manual.map((system: any) => `${system.name}: ${system.manual_mode.confirmed ? 'confirmed' : 'requested'} ${action(system.manual_mode.mode).label.toLowerCase()} until ${f.when(system.manual_mode.end)}.`).join(' ')
+                : current?.reason ?? 'The planner runs when readings arrive.'}
             </Typography>
+            {current?.plan_action && <Typography variant="caption" component="p" color="text.secondary" sx={{ mt: .75 }}>
+              Plan for this interval: {action(current.plan_action).label.toLowerCase()}.{current.planned_import_kw != null ? ` Forecast import ${f.kw(current.planned_import_kw)}.` : ''}
+            </Typography>}
             {d && (
               <Button size="small" onClick={() => setWhy(!why)} aria-expanded={why} aria-controls="why-panel"
                 endIcon={<ExpandMoreRounded sx={{ transform: why ? 'rotate(180deg)' : 'none', transition: 'transform .2s' }} />}
@@ -231,6 +241,7 @@ function RightNow({ st, now }: { st: any; now: number }) {
         <Collapse in={why} id="why-panel">
           <Box sx={{ mt: 2, p: 2, borderRadius: 3, bgcolor: 'background.paper' }}>
             <Typography variant="body2" sx={{ mb: 1.5 }}>{a.help}</Typography>
+            {current?.plan_reason && <Typography variant="body2" sx={{ mb: 1.5 }}>Current plan reasoning: {current.plan_reason}</Typography>}
             <Facts rows={[
               ['Plan made', `${f.time(d.created_at)} (${f.relative(d.created_at, now)})`],
               !manual.length ? ['Saving vs self-use', <>{f.money(s.modelled_saving_24h_aud)} over 24 h <Typography component="span" variant="caption" color="text.secondary">(modelled)</Typography></>] : null,

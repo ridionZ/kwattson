@@ -225,3 +225,33 @@ def test_read_outage_grace_has_a_deadline(db, settings, tmp_path):
         assert result['status'] == 'unverified'
         device.release.assert_awaited()
     asyncio.run(run())
+
+
+def test_overview_uses_current_step_and_command_not_first_plan_action(db,settings,tmp_path):
+    from kwattson.control import current_status
+    now,controller,_=ready_controller(db,settings,tmp_path)
+    decision=controller.latest_decision()
+    db.execute("UPDATE decision_intervals SET action='force_charge',reason='Current interval',import_kwh=2 WHERE decision_id=? AND ts=?",(decision['id'],stamp(now)))
+    decision['summary']['action']='self_use'
+    db.set_meta('control_active',{'main':dict(mode='force_charge',start=stamp(now),end=stamp(now+timedelta(minutes=20)),command_id=1)})
+    status=current_status(db,settings,decision,now,[])
+    assert status['phase']=='confirmed' and status['mode']=='force_charge'
+    assert status['plan_action']=='force_charge' and status['planned_import_kw']>0
+    settings.mode='monitor';db.set_meta('control_active',{})
+    status=current_status(db,settings,decision,now,[])
+    assert status['phase']=='monitor' and status['mode'] is None
+    assert status['plan_action']=='force_charge'  # Remains explicitly forecast-only.
+
+
+def test_overview_detects_measured_grid_charging_even_with_control_off(db,settings,tmp_path):
+    from kwattson.control import current_status
+    now,controller,_=ready_controller(db,settings,tmp_path)
+    reading=SystemReading(now,True,soc=39,pv_kw=8.051,charge_kw=10.889,discharge_kw=0,import_kw=3.448,export_kw=0,load_kw=.61)
+    store_site(db,combine(settings,{'main':reading}))
+    settings.mode='monitor'
+    status=current_status(db,settings,controller.latest_decision(),now,[])
+    assert status['mode'] is None and status['phase']=='monitor'
+    assert status['measured_grid_charge_kw']==pytest.approx(2.838)
+    assert current_status(db,settings,None,now+timedelta(minutes=20),[])['measured_grid_charge_kw'] is None
+    db.execute("UPDATE site_readings SET systems=json_set(systems,'$.main.pv_kw',NULL)")
+    assert current_status(db,settings,None,now,[])['measured_grid_charge_kw'] is None
