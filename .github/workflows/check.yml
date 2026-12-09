@@ -37,4 +37,5 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run test:energy-flow
       - run: npm run build

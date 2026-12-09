@@ -1,28 +1,24 @@
 import { useState, type ReactNode } from 'react';
 import Box from '@mui/material/Box';
+import Dialog from '@mui/material/Dialog';
+import DialogTitle from '@mui/material/DialogTitle';
+import DialogContent from '@mui/material/DialogContent';
+import DialogActions from '@mui/material/DialogActions';
+import ChargeDialog from '../components/ChargeDialog';
+import EnergyFlow from '../components/overview/EnergyFlow';
 import Grid from '@mui/material/Grid';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import Alert from '@mui/material/Alert';
 import Button from '@mui/material/Button';
 import Card from '@mui/material/Card';
-import Chip from '@mui/material/Chip';
 import Collapse from '@mui/material/Collapse';
-import CircularProgress from '@mui/material/CircularProgress';
-import LinearProgress from '@mui/material/LinearProgress';
 import Link from '@mui/material/Link';
 import { useColorScheme } from '@mui/material/styles';
-import WbSunnyRounded from '@mui/icons-material/WbSunnyRounded';
-import HomeRounded from '@mui/icons-material/HomeRounded';
-import BatteryChargingFullRounded from '@mui/icons-material/BatteryChargingFullRounded';
-import ElectricalServicesRounded from '@mui/icons-material/ElectricalServicesRounded';
-import ElectricCarRounded from '@mui/icons-material/ElectricCarRounded';
 import ExpandMoreRounded from '@mui/icons-material/ExpandMoreRounded';
 import AcUnitRounded from '@mui/icons-material/AcUnitRounded';
 import ContentCutRounded from '@mui/icons-material/ContentCutRounded';
 import EvStationRounded from '@mui/icons-material/EvStationRounded';
-import ArrowDownwardRounded from '@mui/icons-material/ArrowDownwardRounded';
-import ArrowUpwardRounded from '@mui/icons-material/ArrowUpwardRounded';
 import CheckCircleRounded from '@mui/icons-material/CheckCircleRounded';
 import RadioButtonUncheckedRounded from '@mui/icons-material/RadioButtonUncheckedRounded';
 import { get, post, errorText } from '../lib/api';
@@ -45,82 +41,150 @@ export function useTokens() {
   return { t: dark ? tokens.dark : tokens.light, actions: dark ? ACTION_COLOR.dark : ACTION_COLOR.light, dark };
 }
 
+type Selection = { kind: 'solar' | 'grid' | 'home' | 'battery' | 'ev' | 'finance' | 'household' | 'alerts'; device?: any };
+
 export default function Overview() {
   const { status: st, statusError, reloadStatus, can } = useApp();
   const now = useNow();
-  // Everyone can see what's scheduled; only members and admins can cancel it.
+  const [selected, setSelected] = useState<Selection | null>(null);
+  const [charging, setCharging] = useState<any>(null);
+  const [alertsOpen, setAlertsOpen] = useState(false);
   const sched = useLoad(() => Promise.all([get<Holiday[]>('/api/holidays'), get<Override[]>('/api/overrides')]), [Math.floor(now / 60000)]);
   const alerts = useLoad<NotificationsDoc>(() => get('/api/notifications?limit=10&unread=true'), [st?.unread]);
   const toast = useToast();
-
   if (!st) return statusError ? <ErrorState message={statusError} onRetry={reloadStatus} /> : <OverviewSkeleton />;
-
   const vehicles = (st.vehicles ?? []).filter((v: any) => v.enabled);
-  const hasSystems = (st.systems ?? []).some((x: any) => x.enabled);
+  const systems = (st.systems ?? []).filter((s: any) => s.enabled);
+  const hasSystems = systems.length > 0;
+  const hasBattery = systems.some((s: any) => !!s.battery);
+  const hasSolar = systems.some((s: any) => s.pv_kwp > 0 || (s.pv_kwp == null && (s.reading?.pv_kw > 0))) || (systems.every((s: any) => s.pv_kwp == null) && (st.today?.solar_kwh > 0 || st.site?.solar_kw > 0));
   const setupNeeded = !st.demo && (!hasSystems || (st.weather_enabled && !st.site_located) || st.using_example_tariff);
   const items = sched.data ? describe(sched.data[0], sched.data[1], vehicles, now) : [];
   const refresh = () => { void sched.reload(); void reloadStatus(); };
-
+  const select = (kind: 'solar' | 'grid' | 'home' | 'battery' | 'ev', device?: any) => setSelected({ kind, device });
+  const vehicle = selected?.kind === 'ev' ? vehicles.find((v: any) => v.id === selected.device?.id) : null;
+  const system = systems.find((s: any) => s.id === selected?.device?.id);
+  const title = selected?.kind === 'ev' ? vehicle?.name ?? 'Vehicles' : ({ solar: 'Solar details', grid: 'Grid details', home: 'Home details', battery: 'Battery details', finance: 'Electricity cost details', household: 'Household actions', alerts: 'Alert details' } as Record<string, string>)[selected?.kind ?? ''];
   async function dismissAlert(id?: number) {
     try {
       await post('/api/notifications/seen' + (id == null ? '' : `?notification_id=${id}`));
       await Promise.all([alerts.reload(), reloadStatus()]);
-      if (id == null) toast('Overview alerts cleared.');
-    } catch (e) {
-      toast(errorText(e), 'error');
-    }
+    } catch (e) { toast(errorText(e), 'error'); }
   }
-
-  return (
-    <Box>
-      <Typography variant="h1" sx={{ position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>Overview</Typography>
-      <Banners st={st} now={now} />
-      <Grid container spacing={2.5}>
-        <Grid size={{ xs: 12, md: 8 }} sx={{ display: 'grid', gap: 2.5, alignContent: 'start' }}>
-          {setupNeeded && (can('admin') || !hasSystems) && <GetStarted st={st} hasSystems={hasSystems} />}
-          {hasSystems && <RightNow st={st} now={now} />}
-          {hasSystems && <LivePower st={st} now={now} />}
-          {hasSystems && <Section title="Weather & solar outlook">
-            <Facts rows={[
-              ['This hour’s temperature', st.weather?.temperature != null ? f.n(st.weather.temperature, 1) + ' °C' : 'Unavailable'],
-              ['Cloud cover', f.pct(st.weather?.cloud_cover)],
-              ['Estimated solar · next hour', f.kwh(st.solar_estimate?.next_hour)],
-              ['Estimated solar · until midnight', f.kwh(st.solar_estimate?.rest_today)],
-            ]} />
-            <Typography component="p" variant="caption" color="text.secondary" sx={{ mt: 1 }}>
-              {st.weather && (st.demo ? 'Simulated weather' : 'Weather by Open-Meteo') + ' · updated ' + f.relative(st.weather.fetched_at) + '. '}
-              {st.solar_estimate?.created_at && 'Solar forecast made ' + f.relative(st.solar_estimate.created_at) + '.'}
-            </Typography>
-            {can('admin') && !st.weather && <Button href="#/settings/home/location">Configure weather</Button>}
-          </Section>}
-          {hasSystems && <ElectricityCost periods={st.money ?? {}} today={st.today} projected={st.money?.projected_today} />}
-          {hasSystems && <Advice st={st} />}
-        </Grid>
-        <Grid size={{ xs: 12, md: 4 }} sx={{ display: 'grid', gap: 2.5, alignContent: 'start' }}>
-          {can('member') && hasSystems && (
-            <Section title="Quick actions">
-              <QuickActions vehicles={vehicles} onDone={refresh} />
-            </Section>
-          )}
-          {hasSystems && <Section title="Scheduled & active">
-            {sched.error ? <ErrorState message={sched.error} onRetry={sched.reload} /> : !sched.data ? <LoadingBlock /> :
-              <Scheduled items={items} canEdit={can('member')} onChanged={refresh} />}
-          </Section>}
-          <Section title="Alerts" titleId="overview-alerts"
-            action={can('member') && alerts.data?.notifications.some((n) => !n.seen) && <Button size="small" onClick={() => void dismissAlert()}>Clear all</Button>}>
-            {alerts.error ? <ErrorState message={alerts.error} onRetry={alerts.reload} /> : !alerts.data ? <LoadingBlock /> :
-              <Box role="region" aria-label="Recent alerts" tabIndex={0} sx={{ maxHeight: { xs: 360, md: 440 }, overflowY: 'auto', scrollbarGutter: 'stable', pr: .5 }}>
-                <AlertsList doc={alerts.data} onDismiss={can('member') ? dismissAlert : undefined} />
-              </Box>}
-            {can('admin') && <Button size="small" href="#/settings/alerts" sx={{ mt: 1.5 }}>Alert settings</Button>}
-          </Section>
-        </Grid>
-      </Grid>
-      <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 3 }}>
-        Updated {f.time(st.server_time)} ({f.getZone().replace('_', ' ')} time). Checks for new readings every 30 seconds.
-      </Typography>
+  return <Box>
+    <Banners st={st} now={now} />
+    <Stack direction="row" useFlexGap sx={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 1.5, mb: 2.5 }}>
+      <Box><Typography variant="h1">Overview</Typography><Typography color="text.secondary" variant="body2">Energy today · {f.dayKey(now)}</Typography></Box>
+      {hasSystems && can('member') && <Button variant="outlined" onClick={() => setSelected({ kind: 'household' })}>Household actions</Button>}
+    </Stack>
+    {setupNeeded && (can('admin') || !hasSystems) && <Box sx={{ mb: 2.5 }}><GetStarted st={st} hasSystems={hasSystems} /></Box>}
+    {hasSystems && <>
+      <Card component="section" aria-label="Your home energy" sx={{ borderRadius: 2, overflow: 'hidden', border: 1, borderColor: 'divider' }}>
+        <Stack direction="row" sx={{ px: { xs: 2, sm: 3 }, pt: 2, justifyContent: 'space-between', alignItems: 'center' }}>
+          <Typography variant="overline" component="h2">Today at home</Typography>
+          <Button size="small" onClick={() => setSelected({ kind: 'finance' })}>Electricity cost details</Button>
+        </Stack>
+        <Box sx={{ mx: { xs: 2, sm: 3 }, py: 2, display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', sm: hasSolar ? '1fr 1.1fr 1fr' : '1fr 1fr' }, gap: 2.5, borderBottom: 1, borderColor: 'divider' }}>
+          <HeroFigure label="Spent today so far" value={f.netCost(st.money?.today?.net_aud)} sub={st.money?.today?.coverage != null ? `${f.pct(st.money.today.coverage * 100)} of elapsed time recorded · includes supply` : 'Recorded cost unavailable'} />
+          <HeroFigure label="Estimated total today" value={f.netCost(st.money?.projected_today)} sub="Modelled · recorded cost + plan until midnight" />
+          {hasSolar && <Box sx={{ gridColumn: { xs: '1 / -1', sm: 'auto' }, color: 'solar.main' }}>
+            <HeroFigure label="Solar generated today" value={f.kwh(st.today?.solar_kwh)} sub={<>Recorded · <strong>{f.kwh(st.solar_estimate?.rest_today)}</strong> remaining forecast (modelled)</>} />
+          </Box>}
+        </Box>
+        <Stack direction="row" useFlexGap sx={{ px: { xs: 2, sm: 3 }, py: 1.5, gap: 2, flexWrap: 'wrap', alignItems: 'center' }}>
+          <Typography variant="caption" color="text.secondary">CURRENT RATES {st.tariff?.label && `· ${st.tariff.label}`}</Typography>
+          <Typography variant="body2">Buy <strong>{f.cents(st.tariff?.buy)}/kWh</strong></Typography>
+          <Typography variant="body2">Feed-in <strong>{f.cents(st.tariff?.sell)}/kWh</strong></Typography>
+          <Link href="#/plan" variant="caption" sx={{ ml: 'auto' }}>View plan</Link>
+        </Stack>
+        <Box sx={{ px: { xs: 1, sm: 3 }, pt: 1, pb: 2 }}>
+          <EnergyFlow st={st} now={now} onSelect={select} />
+          <Typography variant="caption" color="text.secondary" sx={{ px: 1 }}>Latest site reading: {st.site?.ts ? f.relative(st.site.ts, now) : 'unavailable'}.</Typography>
+        </Box>
+        <RightNow st={st} now={now} />
+      </Card>
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', md: '1fr 1fr' }, gap: 2.5, mt: 2.5 }}>
+        <Section title="Scheduled & active" action={<Button size="small" href="#/plan">View plan</Button>}>
+          {sched.error ? <Button onClick={() => void sched.reload()}>Retry schedule</Button> : !sched.data ? <LoadingBlock /> : <Scheduled items={items} canEdit={can('member')} onChanged={refresh} />}
+        </Section>
+        <Section title="Weather & solar outlook">
+          <Facts rows={[
+            ['Temperature', st.weather?.temperature != null ? f.n(st.weather.temperature, 1) + ' °C' : '–'],
+            ['Cloud cover', f.pct(st.weather?.cloud_cover)],
+            ['Solar next hour · modelled', f.kwh(st.solar_estimate?.next_hour)],
+            ['Solar remaining today · modelled', f.kwh(st.solar_estimate?.rest_today)],
+          ]} />
+          <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1 }}>{st.weather ? `${st.demo ? 'Simulated weather' : 'Open-Meteo'} · updated ${f.relative(st.weather.fetched_at)}` : 'Weather unavailable'}{st.solar_estimate?.created_at ? ` · Forecast made ${f.relative(st.solar_estimate.created_at)}` : ''}</Typography>
+          {can('admin') && !st.weather && <Button href="#/settings/home/location">Configure weather</Button>}
+        </Section>
+      </Box>
+      <Box sx={{ mt: 2.5 }}><Advice st={st} /></Box>
+      <Box aria-label="Cost history" sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', md: 'repeat(4, 1fr)' }, gap: 2, my: 2.5, py: 2.5, borderBlock: 1, borderColor: 'divider' }}>
+        {[['yesterday', 'Yesterday'], ['this_week', 'This week so far'], ['last_week', 'Last week']].map(([key, label]) => <Box key={key}><Link href="#/history" underline="hover" color="inherit"><Figure label={label} value={f.netCost(st.money?.[key]?.net_aud)} sub={st.money?.[key]?.coverage != null ? `${f.pct(st.money[key].coverage * 100)} recorded coverage` : 'No recorded cost'} /></Link></Box>)}
+        <Box><Typography variant="caption" color="text.secondary">Understand your energy</Typography><Button href="#/history" sx={{ display: 'block' }}>Explore history</Button></Box>
+      </Box>
+    </>}
+    <Box sx={{ py: 1 }}>
+      <Button onClick={() => setAlertsOpen(!alertsOpen)} aria-expanded={alertsOpen} aria-controls="overview-alerts" endIcon={<ExpandMoreRounded />}>Alerts{alerts.data ? ` · ${alerts.data.notifications.length} unread` : ''}</Button>
+      <Collapse in={alertsOpen} id="overview-alerts"><Box sx={{ mt: 1 }}>
+        {alerts.error ? <><Typography variant="body2">Alerts unavailable.</Typography><Button onClick={() => void alerts.reload()}>Retry alerts</Button></> : !alerts.data ? <LoadingBlock /> : !alerts.data.notifications.length ? <Typography variant="body2" color="text.secondary">No unread alerts.</Typography> : <>
+          {alerts.data.notifications.map(n => <Stack key={n.id} direction="row" sx={{ alignItems: 'center', justifyContent: 'space-between', borderBottom: 1, borderColor: 'divider', py: 1 }}><Typography variant="body2">{n.title}</Typography><Button size="small" aria-label={`View alert: ${n.title}`} onClick={() => setSelected({ kind: 'alerts', device: n })}>View details</Button></Stack>)}
+          {can('member') && <Button onClick={() => void dismissAlert()}>Clear all alerts</Button>}
+        </>}
+      </Box></Collapse>
     </Box>
-  );
+    <Dialog open={!!selected} onClose={() => setSelected(null)} fullWidth maxWidth="sm" aria-labelledby="overview-detail-title">
+      <DialogTitle id="overview-detail-title">{title}</DialogTitle>
+      <DialogContent dividers sx={{ overflowWrap: 'anywhere' }}>
+        {selected?.kind === 'finance' && <ElectricityCost periods={st.money ?? {}} today={st.today} projected={st.money?.projected_today} />}
+        {selected?.kind === 'household' && can('member') && <QuickActions scope="household" hasBattery={hasBattery} vehicles={vehicles} onDone={refresh} />}
+        {selected?.kind === 'battery' && <Stack spacing={2}>
+          {system && <><Typography variant="subtitle2">{system.name}</Typography><Facts rows={[
+            ['Selected battery level · last reading', f.pct(system.reading?.soc)],
+            ['Last reading', system.reading?.ts ? f.relative(system.reading.ts, now) : '–'],
+            ['Stored energy · estimated from level', system.reading?.soc != null && system.battery?.capacity_kwh != null ? f.kwh(system.reading.soc / 100 * system.battery.capacity_kwh) : '–'],
+            ['Charging · last reading', f.kw(system.reading?.charge_kw)],
+            ['Discharging · last reading', f.kw(system.reading?.discharge_kw)],
+          ]} />{system.poll?.ok === false && <Alert severity="warning">{system.poll.error || 'Battery reading unavailable'}</Alert>}</>}
+          <Facts rows={[["Household battery level", f.pct(st.site?.soc)], ['Household stored energy', f.kwh(st.site?.stored_kwh)], ['Planning reserve', f.pct(st.battery_reserve_pct)]]} />
+          {st.site?.soc == null && <Typography variant="body2">Level unknown; the planner treats the battery as at reserve.</Typography>}
+          {systems.filter((s: any) => s.battery && (!selected.device?.id || selected.device.id === s.id)).map((s: any) => <Box key={s.id}><Typography variant="subtitle2">{s.name}</Typography><BatteryModeControls system={s} /></Box>)}
+          <Button href="#/plan" onClick={() => setSelected(null)}>View battery plan</Button>
+        </Stack>}
+        {selected?.kind === 'ev' && (vehicle ? <Stack spacing={2}>
+          <Facts rows={[["Battery level", f.pct(vehicle.reading?.soc ?? vehicle.manual_soc)], ['Reading', vehicle.reading?.ts ? f.relative(vehicle.reading.ts, now) : '–'], ['Connection', vehicle.reading?.plugged_in === 1 ? 'Plugged in' : vehicle.reading?.plugged_in === 0 ? 'Unplugged' : '–']]} />
+          {vehicle.poll?.ok === false && <Alert severity="warning">{vehicle.poll.error || 'Vehicle reading unavailable'}</Alert>}
+          {can('member') && <Button variant="contained" onClick={() => { setSelected(null); setCharging(vehicle); }}>Plan charging</Button>}
+          <VehicleControls vehicle={vehicle} climate />
+        </Stack> : <Stack>{vehicles.map((v: any) => <Button key={v.id} onClick={() => select('ev', v)}>{v.name}</Button>)}</Stack>)}
+        {selected?.kind === 'solar' && <Facts rows={[
+          [system ? `${system.name} solar · last reading` : 'Household solar now', f.kw(system ? system.reading?.pv_kw : st.site?.solar_kw)],
+          ['Last reading', (system ? system.reading?.ts : st.site?.ts) ? f.relative(system ? system.reading.ts : st.site.ts, now) : '–'],
+          ['Household generated today · recorded', f.kwh(st.today?.solar_kwh)],
+          ['Household remaining today · modelled', f.kwh(st.solar_estimate?.rest_today)],
+        ]} />}
+        {selected?.kind === 'grid' && <Facts rows={[["Importing", f.kw(st.site?.import_kw)], ['Exporting', f.kw(st.site?.export_kw)], ['Buy rate', f.cents(st.tariff?.buy) + '/kWh'], ['Feed-in rate', f.cents(st.tariff?.sell) + '/kWh']]} />}
+        {selected?.kind === 'home' && <><Facts rows={[["Home use now · includes EV", f.kw(st.site?.load_kw)], ['Used today · recorded', f.kwh(st.today?.load_kwh)]]} /><Typography variant="body2" sx={{ mt: 2 }}>EV charging is included in home use, not added to it.</Typography>{can('member') && <Button onClick={() => setSelected({ kind: 'household' })}>Household actions</Button>}</>}
+        {selected?.kind === 'alerts' && alerts.data && <AlertsList doc={{ ...alerts.data, notifications: alerts.data.notifications.filter(n => n.id === selected.device?.id) }} onDismiss={can('member') ? id => { void dismissAlert(id); setSelected(null); } : undefined} />}
+      </DialogContent>
+      <DialogActions><Button onClick={() => setSelected(null)}>Return to overview</Button></DialogActions>
+    </Dialog>
+    {charging && can('member') && <ChargeDialog vehicle={charging} initialMode="ready_by" onClose={() => { setSelected({ kind: 'ev', device: charging }); setCharging(null); }} onDone={() => { setSelected({ kind: 'ev', device: charging }); setCharging(null); refresh(); }} />}
+    <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 2 }}>Updated {f.time(st.server_time)} ({f.getZone().replace('_', ' ')} time). Checks for new readings every 30 seconds.</Typography>
+  </Box>;
+}
+
+function HeroFigure({ label, value, sub }: { label: string; value: string; sub: ReactNode }) {
+  const { t } = useTokens();
+  const credit = value.endsWith(' credit');
+  const amount = value.replace(/ (cost|credit)$/, '');
+  return <Box sx={{ minWidth: 0 }}>
+    <Typography variant="caption" component="h3" color="text.secondary">{label}</Typography>
+    <Typography component="p" sx={{ fontSize: { xs: '1.8rem', sm: '2.5rem', lg: '2.9rem' }, fontWeight: 600, letterSpacing: '-.04em', lineHeight: 1.35, my: .5, color: credit ? t.batteryText : undefined }}>
+      {credit ? '−' : ''}{amount}{credit && <Box component="span" sx={{ fontSize: '.75rem', letterSpacing: 0, ml: .75 }}>credit</Box>}
+    </Typography>
+    <Typography variant="caption" color="text.secondary" component="p">{sub}</Typography>
+  </Box>;
 }
 
 function OverviewSkeleton() {
@@ -139,6 +203,7 @@ function OverviewSkeleton() {
 /* ----------------------------------------------------------------- banners */
 function Banners({ st, now }: { st: any; now: number }) {
   const { can } = useApp();
+  const [diagnostic, setDiagnostic] = useState<{ title: string; body: string } | null>(null);
   const out: ReactNode[] = [];
   for (const p of st.pending_tariffs ?? []) {
     out.push(
@@ -156,7 +221,7 @@ function Banners({ st, now }: { st: any; now: number }) {
   if (st.heartbeat && f.ageMinutes(st.heartbeat, now) > 10) out.push(<Alert key="beat" severity="error">The background worker has been silent since {f.relative(st.heartbeat, now)}. Plans and readings aren’t updating.</Alert>);
   for (const s of st.systems ?? []) {
     if (s.enabled && s.poll && !s.poll.ok)
-      out.push(<Alert key={`p${s.id}`} severity="warning">Can’t read {s.name} since {f.relative(s.poll.since, now)}{s.poll.error ? `: ${s.poll.error}` : ''}.</Alert>);
+      out.push(<Alert key={`p${s.id}`} severity="warning" action={s.poll.error && <Button color="inherit" size="small" onClick={() => setDiagnostic({ title: `${s.name} connection details`, body: s.poll.error })}>Details</Button>}>Can’t read {s.name} since {f.relative(s.poll.since, now)}.</Alert>);
   }
   const recovery = st.control_retry;
   if ((st.mode === 'automatic' && ((st.guards ?? []).length || recovery)) || recovery?.phase === 'release') {
@@ -169,7 +234,7 @@ function Banners({ st, now }: { st: any; now: number }) {
   }
   if (st.demo) out.push(<Alert key="demo" severity="info" variant="outlined"><strong>Demo house.</strong> The readings and three weeks of history are simulated. <Link href="#/plan">Explore the battery plan</Link> or <Link href="#/history">see what each day cost</Link>.</Alert>);
   if (!out.length) return null;
-  return <Stack spacing={1.25} sx={{ mb: 2.5 }}>{out}</Stack>;
+  return <><Stack spacing={1.25} sx={{ mb: 2.5 }}>{out}</Stack><Dialog open={!!diagnostic} onClose={() => setDiagnostic(null)} fullWidth maxWidth="sm" aria-labelledby="diagnostic-title"><DialogTitle id="diagnostic-title">{diagnostic?.title}</DialogTitle><DialogContent dividers sx={{ overflowWrap: 'anywhere' }}><Typography sx={{ overflowWrap: 'anywhere' }}>{diagnostic?.body}</Typography></DialogContent><DialogActions><Button onClick={() => setDiagnostic(null)}>Return to overview</Button></DialogActions></Dialog></>;
 }
 
 /* --------------------------------------------------------------- right now */
@@ -177,7 +242,7 @@ function RightNow({ st, now }: { st: any; now: number }) {
   const [why, setWhy] = useState(false);
   const { actions, dark } = useTokens();
   const d = st.decision;
-  const s = d?.summary;
+  const s = d?.summary ?? {};
   const manual = (st.systems ?? []).filter((system: any) => system.manual_mode);
   const current = st.current_control;
   const measuredCharge = (current?.measured_grid_charge_kw ?? 0) > .15;
@@ -187,17 +252,17 @@ function RightNow({ st, now }: { st: any; now: number }) {
   const t = st.tariff;
   return (
     <Card component="section" aria-labelledby="now-title" sx={{
-      p: { xs: 2, sm: 2.5 }, border: 0,
+      p: { xs: 2, sm: 2.5 }, border: 0, borderRadius: 0, borderTop: 1, borderColor: 'divider', boxShadow: 'none',
       bgcolor: dark ? '#14263F' : '#E8EFF8',
     }}>
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={{ xs: 2, sm: 3 }} sx={{ alignItems: { sm: 'center' } }}>
         <Stack direction="row" spacing={2} sx={{ flex: 1, minWidth: 0, alignItems: 'flex-start' }}>
-          <Box aria-hidden sx={{ width: 56, height: 56, borderRadius: 4, display: 'grid', placeItems: 'center', flexShrink: 0, bgcolor: color, color: mode === 'export_priority' || (dark && mode !== 'self_use') ? '#0E2A47' : '#fff' }}>
-            <a.Icon sx={{ fontSize: 30 }} />
+          <Box aria-hidden sx={{ width: 40, height: 40, borderRadius: 2, display: 'grid', placeItems: 'center', flexShrink: 0, bgcolor: color, color: mode === 'export_priority' || (dark && mode !== 'self_use') ? '#0E2A47' : '#fff' }}>
+            <a.Icon sx={{ fontSize: 24 }} />
           </Box>
           <Box sx={{ minWidth: 0 }}>
-            <Typography id="now-title" variant="overline" component="h2" color="text.secondary" sx={{ display: 'block', lineHeight: 1.6 }}>Right now</Typography>
-            <Typography variant="h5" component="p" sx={{ fontSize: { xs: '1.25rem', sm: '1.5rem' } }}>{measuredCharge ? 'Grid charging detected'
+            <Typography id="now-title" variant="overline" component="h2" color="text.secondary" sx={{ display: 'block', lineHeight: 1.6 }}>Current plan</Typography>
+            <Typography variant="h5" component="p" sx={{ fontSize: { xs: '1.1rem', sm: '1.2rem' } }}>{measuredCharge ? 'Grid charging detected'
               : current?.phase === 'monitor' ? 'Automatic battery control off'
               : current?.phase === 'paused' ? 'Battery control paused'
               : current?.phase === 'confirmed' ? manual.length > 1 ? 'Temporary battery modes' : mode === 'mixed' ? 'Multiple battery modes' : a.label
@@ -219,24 +284,8 @@ function RightNow({ st, now }: { st: any; now: number }) {
             )}
           </Box>
         </Stack>
-        {t && (
-          <Box sx={{ display: 'grid', gridTemplateColumns: 'auto auto', columnGap: 3, rowGap: 0.25, flexShrink: 0, pl: { sm: 3 }, borderLeft: { sm: 1 }, borderColor: { sm: 'divider' }, pt: { xs: 1.5, sm: 0 }, borderTop: { xs: 1, sm: 0 } }}>
-            <Typography variant="caption" color="text.secondary" sx={{ gridColumn: '1 / -1' }}>
-              <Chip size="small" label={t.label} sx={{ height: 22, mr: 0.75 }} />
-              price now
-            </Typography>
-            <Box>
-              <Typography variant="h5" component="p">{f.n(t.buy * 100)}<Box component="span" sx={{ fontSize: '0.8rem', fontWeight: 600, ml: 0.25 }}>c</Box></Typography>
-              <Typography variant="caption" color="text.secondary">Buy, per kWh</Typography>
-            </Box>
-            <Box>
-              <Typography variant="h5" component="p">{f.n(t.sell * 100)}<Box component="span" sx={{ fontSize: '0.8rem', fontWeight: 600, ml: 0.25 }}>c</Box></Typography>
-              <Typography variant="caption" color="text.secondary">Feed-in, per kWh</Typography>
-            </Box>
-          </Box>
-        )}
       </Stack>
-      {(st.tariff_today ?? []).length > 0 && <PriceDay periods={st.tariff_today} now={now} />}
+      {why && (st.tariff_today ?? []).length > 0 && <PriceDay periods={st.tariff_today} now={now} />}
       {d && (
         <Collapse in={why} id="why-panel">
           <Box sx={{ mt: 2, p: 2, borderRadius: 3, bgcolor: 'background.paper' }}>
@@ -258,38 +307,6 @@ function RightNow({ st, now }: { st: any; now: number }) {
 }
 
 /* -------------------------------------------------------------- live power */
-function Tile({ icon, tone, label, value, sub, children }: { icon: ReactNode; tone: { fg: string; bg: string }; label: string; value: ReactNode; sub?: ReactNode; children?: ReactNode }) {
-  return (
-    <Box sx={{ p: 1.75, borderRadius: 3, border: 1, borderColor: 'divider', bgcolor: 'background.paper', display: 'flex', flexDirection: 'column', gap: 0.5, minWidth: 0 }}>
-      <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-        <Box aria-hidden sx={{ width: 30, height: 30, borderRadius: '50%', display: 'grid', placeItems: 'center', bgcolor: tone.bg, color: tone.fg, '& svg': { fontSize: 18 } }}>{icon}</Box>
-        <Typography variant="subtitle2" component="h3" color="text.secondary">{label}</Typography>
-      </Stack>
-      <Typography variant="h4" component="p" sx={{ fontSize: { xs: '1.5rem', sm: '1.75rem' }, mt: 0.5 }}>{value}</Typography>
-      {children}
-      {sub && <Typography variant="caption" color="text.secondary" component="div">{sub}</Typography>}
-    </Box>
-  );
-}
-
-function BatteryRing({ soc, color, track, reserve }: { soc: number | null; color: string; track: string; reserve?: number | null }) {
-  return (
-    <Box sx={{ position: 'relative', width: 96, height: 96, flexShrink: 0 }}>
-      {reserve != null && (
-        <Box aria-hidden sx={{ position: 'absolute', inset: 0, transform: `rotate(${reserve * 3.6}deg)`, zIndex: 1, pointerEvents: 'none' }}>
-          <Box sx={{ position: 'absolute', left: 'calc(50% - 1.5px)', top: -3, width: 3, height: 13, borderRadius: 1, bgcolor: 'text.primary' }} />
-        </Box>
-      )}
-      <CircularProgress variant="determinate" value={100} size={96} thickness={5} sx={{ color: track, position: 'absolute' }} aria-hidden />
-      <CircularProgress variant="determinate" value={soc ?? 0} size={96} thickness={5} sx={{ color, position: 'absolute', '& circle': { strokeLinecap: 'round' } }}
-        aria-label="Battery level" />
-      <Box sx={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center' }}>
-        <Typography variant="h5" component="span">{soc == null ? '–' : f.pct(soc)}</Typography>
-      </Box>
-    </Box>
-  );
-}
-
 /** Shown until a system is added: what to set up, in order, with a link to each place. */
 function GetStarted({ st, hasSystems }: { st: any; hasSystems: boolean }) {
   const { can } = useApp();
@@ -328,82 +345,6 @@ function GetStarted({ st, hasSystems }: { st: any; hasSystems: boolean }) {
   );
 }
 
-function LivePower({ st, now }: { st: any; now: number }) {
-  const { t } = useTokens();
-  const s = st.site ?? {};
-  const charging = (s.charge_kw ?? 0) > 0.05;
-  const discharging = (s.discharge_kw ?? 0) > 0.05;
-  const importing = (s.import_kw ?? 0) > 0.05;
-  const exporting = (s.export_kw ?? 0) > 0.05;
-  const solarTone = { fg: t.solarText, bg: t.solarContainer };
-  const neutral = { fg: 'text.secondary', bg: 'action.hover' };
-  const vehicles = (st.vehicles ?? []).filter((v: any) => v.enabled);
-  const nextBlock = (st.advice?.schedule ?? [])[1];
-  return (
-    <Section title="Live power" action={s.ts && <Typography variant="caption" color="text.secondary">{f.relative(s.ts, now)}</Typography>}>
-      <Box sx={{ display: 'grid', gap: 1.5, gridTemplateColumns: { xs: '1fr 1fr', sm: 'repeat(4, 1fr)' } }}>
-        <Box sx={{ gridColumn: { xs: '1 / -1', sm: 'span 2' }, gridRow: { sm: 'span 2' }, p: 2, borderRadius: 3, bgcolor: t.batteryContainer, display: 'flex', gap: 2, alignItems: 'center' }}>
-          <BatteryRing soc={s.soc ?? null} color={t.battery} track={t.battery + '33'} reserve={st.battery_reserve_pct} />
-          <Box sx={{ minWidth: 0 }}>
-            <Stack direction="row" spacing={0.75} sx={{ alignItems: 'center', color: t.batteryText }}>
-              <BatteryChargingFullRounded fontSize="small" />
-              <Typography variant="subtitle2" component="h3">Battery</Typography>
-            </Stack>
-            <Typography variant="h5" component="p" sx={{ mt: 0.5, color: 'text.primary', fontSize: '1.25rem' }}>
-              {charging ? `Charging ${f.kw(s.charge_kw)}` : discharging ? `Discharging ${f.kw(s.discharge_kw)}` : 'Idle'}
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              {s.stored_kwh != null ? `${f.kwh(s.stored_kwh)} stored of ${f.kwh(s.capacity_kwh, 0)}` : 'Level unknown (treated as at reserve)'}
-            </Typography>
-            {st.battery_reserve_pct != null && (
-              <Typography variant="caption" color="text.secondary" component="p" sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                <Box component="span" aria-hidden sx={{ width: 3, height: 11, borderRadius: 1, bgcolor: 'text.primary', display: 'inline-block' }} />
-                Reserve {f.pct(st.battery_reserve_pct)}: the plan never goes below this
-              </Typography>
-            )}
-            {nextBlock && (
-              <Typography variant="body2" sx={{ mt: 1.5, pt: 1.5, borderTop: 1, borderColor: t.battery + '55' }}>
-                Next: <strong>{action(nextBlock.action).label}</strong> at {f.when(nextBlock.start, now)}, ending near {f.pct(nextBlock.soc_end)}
-              </Typography>
-            )}
-          </Box>
-        </Box>
-        <Tile icon={<WbSunnyRounded />} tone={solarTone} label="Solar" value={f.kw(s.solar_kw)}
-          sub={s.output_limited ? 'Limited by the inverter' : (s.solar_kw ?? 0) < 0.05 ? 'No sun right now' : 'Generating'} />
-        <Tile icon={<HomeRounded />} tone={neutral} label="Home" value={f.kw(s.load_kw)}
-          sub={(s.ev_kw ?? 0) > 0.05 ? `incl. car ${f.kw(s.ev_kw)}` : 'Using now'} />
-        <Tile icon={<ElectricalServicesRounded />} tone={neutral} label="Grid"
-          value={importing ? f.kw(s.import_kw) : exporting ? f.kw(s.export_kw) : '0 kW'}
-          sub={<Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
-            {importing ? <ArrowDownwardRounded sx={{ fontSize: 14 }} /> : exporting ? <ArrowUpwardRounded sx={{ fontSize: 14, color: t.gridOut }} /> : null}
-            <span>{importing ? `Importing at ${f.cents(st.tariff?.buy)}/kWh` : exporting ? `Exporting at ${f.cents(st.tariff?.sell)}/kWh` : 'Not importing or exporting'}</span>
-          </Stack>} />
-        {vehicles.map((v: any) => <VehicleTile key={v.id} vehicle={v} now={now} />)}
-      </Box>
-      {(st.systems ?? []).map((s: any) => <BatteryModeControls key={s.id} system={s} />)}
-    </Section>
-  );
-}
-
-function VehicleTile({ vehicle: v, now }: { vehicle: any; now: number }) {
-  const { t } = useTokens();
-  const r = v.reading;
-  const fresh = r && f.ageMinutes(r.ts, now) <= 25;
-  const soc = r?.soc ?? v.manual_soc;
-  const state = !r ? 'No live data' : !fresh ? 'Reading is out of date' : r.at_home === 0 ? 'Away'
-    : r.charging === 1 ? `Charging${r.charge_kw ? ` ${f.kw(r.charge_kw)}` : ' (power estimated)'}`
-    : r.plugged_in === 1 ? 'Plugged in, not charging' : r.plugged_in === 0 ? 'Not plugged in' : 'Connection state unknown';
-  return <Tile icon={<ElectricCarRounded />} tone={{ fg: t.batteryText, bg: t.batteryContainer }} label={v.name}
-    value={soc != null ? f.pct(soc) : '–'}>
-    <Typography variant="body2" sx={{ my: .75 }}>{state}</Typography>
-    {soc != null && <LinearProgress variant="determinate" value={soc} aria-label={`${v.name} battery level`}
-      sx={{ bgcolor: t.battery + '33', '& .MuiLinearProgress-bar': { bgcolor: t.battery } }} />}
-    {r?.ts && <Typography variant="caption" component="p" sx={{ mt: .5 }}>Read {f.relative(r.ts, now)}</Typography>}
-    {v.poll?.ok === false && <Typography variant="caption" color="error" component="p">{v.poll.error}</Typography>}
-    <VehicleControls vehicle={v} />
-  </Tile>;
-}
-
 /* ------------------------------------------------------------------- today */
 function Figure({ label, value, sub, positive }: { label: ReactNode; value: string; sub?: ReactNode; positive?: boolean }) {
   const { t } = useTokens();
@@ -434,8 +375,8 @@ function ElectricityCost({ periods, today, projected }: { periods: Record<string
       </Box>
       {today && <Stack spacing={0.5} sx={{ mt: 2, pt: 1.5, borderTop: 1, borderColor: 'divider' }}>
         <Facts rows={[
-          ['Today vs plain self-use', f.better(today.saving_vs_self_use_aud)],
-          ['Today vs no solar', f.better(today.no_solar_net_aud - today.net_aud)],
+          ['Today vs plain self-use · modelled comparison', f.better(today.saving_vs_self_use_aud)],
+          ['Today vs no solar · modelled comparison', today.no_solar_net_aud != null && today.net_aud != null ? f.better(today.no_solar_net_aud - today.net_aud) : '–'],
         ]} />
         <Typography variant="caption" color="text.secondary">
           Solar {f.kwh(today.solar_kwh)} · used {f.kwh(today.load_kwh)} · imported {f.kwh(today.import_kwh)} · exported {f.kwh(today.export_kwh)}

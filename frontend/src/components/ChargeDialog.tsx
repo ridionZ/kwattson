@@ -121,14 +121,14 @@ function ChargeTimeline({ tariffs, windows }: { tariffs: TariffWindow[]; windows
   );
 }
 
-export default function ChargeDialog({ vehicle, onClose, onDone }: {
-  vehicle: ChargingVehicle; onClose: () => void; onDone: () => void;
+export default function ChargeDialog({ vehicle, onClose, onDone, initialMode = 'time' }: {
+  initialMode?: Mode; vehicle: ChargingVehicle; onClose: () => void; onDone: () => void;
 }) {
   const id = useId();
   const toast = useToast();
   const fullScreen = useMediaQuery((t: Theme) => t.breakpoints.down('sm'));
   const [openedAt] = useState(Date.now);
-  const [mode, setMode] = useState<Mode>('time');
+  const [mode, setMode] = useState<Mode>(initialMode);
   const [timeKind, setTimeKind] = useState<'in' | 'at'>('in');
   const [hours, setHours] = useState('4');
   const [clock, setClock] = useState(() => f.localInput(openedAt + 3 * 3600e3));

@@ -87,6 +87,7 @@ The history records readings and planning decisions so you can compare forecasts
 - Alerts by phone app, email or chat (ntfy, Telegram, Pushover, Discord, Home Assistant or email),
   and you choose which ones you get.
 - Connect your inverter first. FoxESS can fill in its AC rating and grid-connected reserve. Review those values and enter any remaining hardware limits.
+- Overview brings together today’s recorded electricity cost, the modelled total through midnight, solar generated so far and the remaining solar forecast. The house-centred flow diagram adapts to configured devices; open a device for its controls and connection details. Source colours merge along the shared energy bus, while EV branches stay purple. Missing or stale readings stop the animation. Plan, History and Settings remain separate pages.
 - Overview shows local weather and estimated solar energy for the next hour and the rest of today. In **History → Forecast accuracy**, choose a saved run to compare predicted and measured generation, electricity use and battery level. Comparisons start with the first completed half-hours.
 - Several people in the house can have their own login, with different levels of access.
 - Works with Home Assistant, including an optional automation that pre-cools or pre-heats the
@@ -140,7 +141,7 @@ This is free software provided as is: you stay responsible for your own system.
   ready-made instructions for common jobs, such as adding support for a new inverter or checking
   the dashboard.
 - [docs/](docs/) explains how the predictions and planning work, what data is stored, and how to write a plugin.
-- To build the dashboard yourself: `cd frontend && npm ci --ignore-scripts && npm run build`.
+- To build the dashboard yourself: `cd frontend && npm ci --ignore-scripts && npm run test:energy-flow && npm run build`.
 
 ## Licence
 

@@ -30,7 +30,7 @@ type Kind = 'away' | 'reserve' | 'hold' | 'no_battery_export' | 'ev_charge_now' 
 type Open = { kind: Kind; vehicle?: ChargingVehicle } | null;
 type OtherAction = { kind: Exclude<Kind, 'ev_charge_now'>; vehicle?: ChargingVehicle };
 
-export default function QuickActions({ vehicles, onDone }: { vehicles: ChargingVehicle[]; onDone: () => void }) {
+export default function QuickActions({ vehicles, onDone, scope = 'all', hasBattery = true }: { vehicles: ChargingVehicle[]; onDone: () => void; scope?: 'all' | 'household'; hasBattery?: boolean }) {
   const [open, setOpen] = useState<Open>(null);
   const items: { kind: Kind; label: string; Icon: typeof LuggageRounded; vehicle?: ChargingVehicle; tone: string }[] = [
     { kind: 'away', label: 'Going away', Icon: LuggageRounded, tone: 'primary' },
@@ -45,7 +45,7 @@ export default function QuickActions({ vehicles, onDone }: { vehicles: ChargingV
   return (
     <>
       <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr 1fr', sm: 'repeat(3, 1fr)', md: '1fr 1fr' }, gap: 1 }}>
-        {items.map(({ kind, label, Icon, vehicle, tone }) => (
+        {items.filter(item => (scope === 'all' || !item.vehicle) && (hasBattery || !['reserve', 'hold', 'no_battery_export'].includes(item.kind))).map(({ kind, label, Icon, vehicle, tone }) => (
           <Button key={kind + (vehicle?.id ?? '')} variant="outlined" color="inherit" onClick={() => setOpen({ kind, vehicle })}
             startIcon={<Icon sx={{ color: tone === 'battery' ? 'battery.main' : 'primary.main' }} />}
             sx={{

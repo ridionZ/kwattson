@@ -365,7 +365,7 @@ async def status(request: Request):
                 pass
         systems.append(dict(id=s.id, name=s.name, plugin=s.plugin, enabled=s.enabled, controllable=s.controllable,
                             reading=latest, poll=engine.devices.status.get(f'system:{s.id}'),
-                            battery=s.battery.model_dump() if s.battery else None, ac_kw=s.ac_kw,
+                            battery=s.battery.model_dump() if s.battery else None, ac_kw=s.ac_kw, pv_kwp=s.pv_kwp,
                             supported_modes=list(getattr(registry.get(s.plugin, 'system'), 'supported_modes', ())),
                             export_floor_pct=floor,
                             manual_charge_limit_kw=power_limits[0], manual_export_limit_kw=power_limits[1],

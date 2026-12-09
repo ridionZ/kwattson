@@ -321,3 +321,15 @@ def test_data_directory_cannot_switch_between_demo_and_normal(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match='separate data directories'):
         create_app(Runtime(data_dir=tmp_path, app_url=ORIGIN, dev_http=True, worker=False))
     assert app.state.db.settings() == before
+
+
+def test_status_exposes_configured_solar_capacity(client):
+    login(client)
+    settings = client.get('/api/settings').json()
+    # Configured PV determines optional dashboard nodes, including at night.
+    data = settings.get('settings', settings)
+    systems = data['systems']
+    status = client.get('/api/status').json()
+    assert {s['id']: s['pv_kwp'] for s in status['systems']} == {
+        s['id']: s['pv_kwp'] for s in systems
+    }
