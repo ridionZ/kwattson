@@ -2,7 +2,7 @@
 export type EnergyKind = 'solar' | 'grid' | 'home' | 'battery' | 'ev';
 export type Source = 'solar' | 'grid' | 'battery';
 export interface Reading {
-  ts?: string; pv_kw?: number | null; solar_kw?: number | null; load_kw?: number | null;
+  ts?: string; received_at?: string; pv_kw?: number | null; solar_kw?: number | null; load_kw?: number | null;
   import_kw?: number | null; export_kw?: number | null; charge_kw?: number | null;
   discharge_kw?: number | null; soc?: number | null; charging?: number | boolean | null;
   at_home?: number | boolean | null; plugged_in?: number | boolean | null;
@@ -23,13 +23,16 @@ export interface EnergyStatus {
 export interface EnergyNode {
   id: string; kind: EnergyKind; name: string; power: number | null;
   /** Positive = injection into bus, negative = withdrawal. Home includes EV. */
-  injection: number | null; live: boolean; status: string; soc?: number | null; device?: EnergyDevice;
+  injection: number | null; live: boolean; status: string; note?: string; soc?: number | null; device?: EnergyDevice;
 }
 export interface EnergyModel { nodes: EnergyNode[]; live: boolean; message: string; balance: number | null }
 export const finitePower = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
 export function freshReading(r: Reading | null | undefined, now: number, minutes = 15): boolean {
+  return recentReading(r, now, minutes) && r?.time_verified !== 0 && r?.time_verified !== false;
+}
+function recentReading(r: Reading | null | undefined, now: number, minutes: number): boolean {
   const ts = r?.ts ? Date.parse(r.ts) : NaN;
-  return Number.isFinite(ts) && Number.isFinite(now) && now - ts >= -60_000 && now - ts <= minutes * 60_000 && r?.time_verified !== 0 && r?.time_verified !== false;
+  return Number.isFinite(ts) && Number.isFinite(now) && now - ts >= -60_000 && now - ts <= minutes * 60_000;
 }
 const net = (a: unknown, b: unknown) => {
   const x = finitePower(a), y = finitePower(b);
@@ -68,17 +71,24 @@ export function buildEnergyModel(st: EnergyStatus | null | undefined, now: numbe
     live: siteLive && load !== null, status: vehicles.length ? 'Total including EV' : 'Household demand' });
   for (const v of vehicles) {
     const r = v.reading;
-    const fresh = freshReading(r, now, 25) && v.poll?.ok !== false;
+    // Some vendors (including MG) report state without a device timestamp. Their
+    // receipt-dated state is useful to display, but cannot verify live power flow.
+    const fresh = recentReading(r, now, 25) && v.poll?.ok !== false;
+    const verified = freshReading(r, now, 25);
     const charging = r?.charging === 1 || r?.charging === true;
     const confirmed = v.home_charging?.confirmed === true;
     const estimated = v.home_charging?.source === 'plan_assumption';
     const power = finitePower(r?.charge_kw);
-    const live = siteLive && fresh && charging && confirmed && !estimated && r?.at_home !== 0 && r?.at_home !== false && power !== null;
+    const live = siteLive && fresh && verified && charging && confirmed && !estimated && r?.at_home !== 0 && r?.at_home !== false && power !== null;
+    const state = r?.at_home === 0 || r?.at_home === false ? 'Away'
+      : estimated ? 'Home charging estimated' : charging ? confirmed ? power === null ? 'Charging · power unknown' : 'Charging at home' : 'Charging · location unconfirmed'
+      : r?.plugged_in === 1 || r?.plugged_in === true ? 'Plugged in'
+      : r?.charging == null && r?.plugged_in == null ? 'Charge state unknown' : 'Not charging';
     nodes.push({ id: `ev:${v.id}`, kind: 'ev', name: v.name ?? 'EV', power: fresh ? power : null, injection: null,
       live, device: v, soc: percent(r?.soc),
-      status: !fresh ? 'Reading unavailable' : r?.at_home === 0 || r?.at_home === false ? 'Away'
-        : estimated ? 'Home charging estimated' : charging ? confirmed ? power === null ? 'Charging · power unknown' : 'Charging at home' : 'Charging · location unconfirmed'
-        : r?.plugged_in === 1 || r?.plugged_in === true ? 'Plugged in' : 'Not charging' });
+      status: !r ? 'Reading unavailable' : v.poll?.ok === false ? 'Connection needs attention'
+        : !fresh ? 'Reading out of date' : `${state}${verified ? '' : ' · reported'}`,
+      note: fresh && !verified ? 'Reported by vehicle; device timestamp unavailable. Live power flow is not verified.' : undefined });
   }
   const primary = nodes.filter(n => n.kind !== 'ev');
   // Missing readings must not disappear inside the backend's aggregate sums.

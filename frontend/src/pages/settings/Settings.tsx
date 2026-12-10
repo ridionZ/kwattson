@@ -25,6 +25,7 @@ import { useApp } from '../../lib/app';
 import { ErrorState, LoadingBlock, PageHeader } from '../../components/common';
 import { SettingsCtx, type SettingsDoc } from './ctx';
 import Account from './Account';
+import Alert from '@mui/material/Alert';
 
 const Systems = lazy(() => import('./Systems'));
 const Alerts = lazy(() => import('./Alerts'));
@@ -85,7 +86,9 @@ export default function Settings({ section, sub }: { section?: string; sub?: str
       <Box sx={{ display: 'grid', gap: 3, gridTemplateColumns: { xs: '1fr', md: '240px 1fr' } }}>
         {wide && nav}
         <Box sx={{ minWidth: 0 }}>
-          {active?.key === 'account' ? <Account /> : <AdminSettings section={active!.key} label={active!.label} sub={sub} />}
+          {import.meta.env.MODE === 'demo' && ['account','users','connections'].includes(active!.key)
+            ? <><PageHeader title={active!.label} /><Alert severity="info">Accounts, passwords, API tokens and service connections need a self-hosted installation. This public demo never connects to real accounts. Please don’t enter credentials here.</Alert></>
+            : active?.key === 'account' ? <Account /> : <AdminSettings section={active!.key} label={active!.label} sub={sub} />}
         </Box>
       </Box>
     </Box>

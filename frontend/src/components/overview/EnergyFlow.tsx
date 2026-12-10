@@ -5,7 +5,7 @@ import ButtonBase from '@mui/material/ButtonBase';
 import Typography from '@mui/material/Typography';
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useColorScheme } from '@mui/material/styles';
-import { buildEnergyGeometry, buildEnergyModel, flowPath, type EnergyKind, type EnergyStatus } from './energyFlow';
+import { buildEnergyGeometry, buildEnergyModel, flowPath, type EnergyKind, type EnergyStatus } from './energyModel';
 
 export interface EnergyFlowProps {
   st: EnergyStatus | null | undefined;
@@ -101,7 +101,7 @@ export default function EnergyFlow({ st, now, onSelect }: EnergyFlowProps) {
         const b = geometry.boxes[n.id];
         const isHome = n.kind === 'home';
         const summary = `${n.name}, ${kw(n.power)}, ${n.status}${n.soc != null ? `, ${Math.round(n.soc)} percent battery` : ''}`;
-        return <ButtonBase key={n.id} data-kind={n.kind} data-node-id={n.id} aria-label={`${summary}, details`}
+        return <ButtonBase key={n.id} data-kind={n.kind} data-node-id={n.id} aria-label={`${summary}, details`} title={n.note}
           onClick={() => onSelect(n.kind, n.device)} sx={{ position: 'absolute', left: b.x - b.w / 2, top: b.y - b.h / 2, width: b.w, height: b.h,
             display: 'flex', flexDirection: 'column', alignItems: isHome ? 'center' : 'flex-start', justifyContent: 'center', textAlign: isHome ? 'center' : 'left',
             gap: .4, p: isHome ? 1 : 1.25, borderRadius: 1.25, bgcolor: isHome ? (dark ? '#142232' : '#f8fafc') : (dark ? '#1c2e40' : '#ffffff'),

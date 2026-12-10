@@ -41,8 +41,9 @@ export default function Alerts() {
     <Box>
       <PageHeader title="Alerts" sub="Where alerts go, which ones you get, and when." />
       <Stack spacing={2.5}>
-        <Section title="Where to send" action={<Button size="small" variant="outlined" startIcon={<AddRounded />} onClick={() => setAdding(true)}>Add channel</Button>}>
-          {ch.error ? <ErrorState message={ch.error} onRetry={ch.reload} /> : !ch.data ? <LoadingBlock /> : <Channels data={ch.data} reload={ch.reload} />}
+        <Section title="Where to send" action={import.meta.env.MODE !== 'demo' && <Button size="small" variant="outlined" startIcon={<AddRounded />} onClick={() => setAdding(true)}>Add channel</Button>}>
+          {import.meta.env.MODE === 'demo' ? <Typography variant="body2">Sample alerts appear in the dashboard. Email, phone and webhook connections need a self-hosted installation; the public demo never sends messages.</Typography>
+            : ch.error ? <ErrorState message={ch.error} onRetry={ch.reload} /> : !ch.data ? <LoadingBlock /> : <Channels data={ch.data} reload={ch.reload} />}
         </Section>
         <Box>
           <Typography variant="h2" sx={{ mb: 0.5 }}>What to send</Typography>

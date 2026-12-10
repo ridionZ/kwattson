@@ -39,3 +39,18 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run test:energy-flow
       - run: npm run build
+      - run: npm run build:demo
+  browser-demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: frontend
+      - run: npm run build:demo
+        working-directory: frontend
+      - run: python -m pip install 'playwright==1.65.2'
+      - run: python -m playwright install --with-deps chromium
+      - run: python tools/check_browser_demo.py

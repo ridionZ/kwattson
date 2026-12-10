@@ -153,6 +153,7 @@ export default function Overview() {
         </Stack>}
         {selected?.kind === 'ev' && (vehicle ? <Stack spacing={2}>
           <Facts rows={[["Battery level", f.pct(vehicle.reading?.soc ?? vehicle.manual_soc)], ['Reading', vehicle.reading?.ts ? f.relative(vehicle.reading.ts, now) : '–'], ['Connection', vehicle.reading?.plugged_in === 1 ? 'Plugged in' : vehicle.reading?.plugged_in === 0 ? 'Unplugged' : '–']]} />
+          {(vehicle.reading?.time_verified === 0 || vehicle.reading?.time_verified === false) && <Typography variant="caption" color="text.secondary">The vehicle reports its state without a verified device timestamp. This reading cannot confirm live power flow.</Typography>}
           {vehicle.poll?.ok === false && <Alert severity="warning">{vehicle.poll.error || 'Vehicle reading unavailable'}</Alert>}
           {can('member') && <Button variant="contained" onClick={() => { setSelected(null); setCharging(vehicle); }}>Plan charging</Button>}
           <VehicleControls vehicle={vehicle} climate />
@@ -232,7 +233,7 @@ function Banners({ st, now }: { st: any; now: number }) {
       {recovery && <ControlRetry recovery={recovery} />}
     </Alert>);
   }
-  if (st.demo) out.push(<Alert key="demo" severity="info" variant="outlined"><strong>Demo house.</strong> The readings and three weeks of history are simulated. <Link href="#/plan">Explore the battery plan</Link> or <Link href="#/history">see what each day cost</Link>.</Alert>);
+  if (st.demo && import.meta.env.MODE !== 'demo') out.push(<Alert key="demo" severity="info" variant="outlined"><strong>Demo house.</strong> The readings and three weeks of history are simulated. <Link href="#/plan">Explore the battery plan</Link> or <Link href="#/history">see what each day cost</Link>.</Alert>);
   if (!out.length) return null;
   return <><Stack spacing={1.25} sx={{ mb: 2.5 }}>{out}</Stack><Dialog open={!!diagnostic} onClose={() => setDiagnostic(null)} fullWidth maxWidth="sm" aria-labelledby="diagnostic-title"><DialogTitle id="diagnostic-title">{diagnostic?.title}</DialogTitle><DialogContent dividers sx={{ overflowWrap: 'anywhere' }}><Typography sx={{ overflowWrap: 'anywhere' }}>{diagnostic?.body}</Typography></DialogContent><DialogActions><Button onClick={() => setDiagnostic(null)}>Return to overview</Button></DialogActions></Dialog></>;
 }

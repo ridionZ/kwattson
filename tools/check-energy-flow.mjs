@@ -1,6 +1,6 @@
 /** Run with Node 24+: node tools/check-energy-flow.mjs (no browser or hardware). */
 import assert from 'node:assert/strict';
-import { buildEnergyModel, buildEnergyGeometry } from '../frontend/src/components/overview/energyFlow.ts';
+import { buildEnergyModel, buildEnergyGeometry } from '../frontend/src/components/overview/energyModel.ts';
 const now = Date.parse('2026-12-09T02:00:00Z');
 const ts = new Date(now).toISOString();
 function status({solar=1, grid=2, battery=1, ev=0}={}) {
@@ -42,7 +42,24 @@ for(const change of [
  s=>{s.vehicles[0].reading.charge_kw=null},
  s=>{s.vehicles[0].reading.at_home=0},
  s=>{s.vehicles[0].reading.ts='2020-01-01T00:00:00Z'},
+ s=>{s.vehicles[0].reading.time_verified=0},
 ]){const s=status({ev:2});change(s);assert.equal(buildEnergyModel(s,now).nodes.find(n=>n.kind==='ev').live,false,'Unverified EV charging does not animate at home');}
+const mg = status({ev:2});
+mg.vehicles[0].poll = {ok:true};
+mg.vehicles[0].reading.time_verified = 0;
+let car = buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev');
+assert.equal(car.status,'Charging at home · reported','A successful receipt-dated MG reply remains visible');
+assert.equal(car.power,2);
+assert.equal(car.soc,50);
+assert.equal(car.live,false,'Receipt freshness alone cannot animate measured EV flow');
+mg.vehicles[0].reading.charging=0; mg.vehicles[0].reading.plugged_in=1;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').status,'Plugged in · reported');
+mg.vehicles[0].poll.ok=false;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').status,'Connection needs attention');
+mg.vehicles[0].poll.ok=true; mg.vehicles[0].reading.ts='2020-01-01T00:00:00Z';
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').status,'Reading out of date');
+mg.vehicles[0].reading=null;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').status,'Reading unavailable');
 const plain=status({solar:0,battery:0});plain.systems[0].pv_kwp=0;plain.systems[0].battery=null;
 assert.deepEqual(buildEnergyModel(plain,now).nodes.map(n=>n.kind).sort(),['grid','home']);
 const multi=status({solar:2,grid:2,battery:2,ev:2});multi.systems[0].reading.pv_kw=1;multi.systems[0].reading.discharge_kw=1;multi.systems.push({...structuredClone(multi.systems[0]),id:'second'});

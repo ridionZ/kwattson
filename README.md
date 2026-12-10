@@ -2,7 +2,7 @@
   <img alt="kWattson — Every kilowatt, wisely planned." src="docs/brand/banner.svg" width="100%">
 </p>
 
-kWattson helps you decide when to charge your home battery, use stored solar or export it.
+**kWattson (pronounced kiloWattson)** helps you decide when to charge your home battery, use stored solar or export it.
 It combines your meter readings, the weather forecast and the prices on your electricity bill
 into a two-day plan. It starts in monitoring mode. Each planned action includes a reason.
 
@@ -12,7 +12,16 @@ into a two-day plan. It starts in monitoring mode. Each planned action includes 
 
 ## Try the demo
 
-From the project directory with Docker installed, run:
+**[Try kWattson in your browser →](https://ridionz.github.io/kwattson/)** — no installation or sign-in needed.
+
+Explore the overview, battery modes, EV controls, plans, history and settings with simulated
+devices and sample data. Changes stay in your browser; **Reset demo** restores the sample house.
+The demo uses your browser’s time zone and, with browser permission, your approximate location
+to adjust the sample daylight curve. Coordinates stay in your browser. Weather, readings and
+costs are simulated, and interactive projections use illustrative rules rather than the full
+server optimiser. Accounts and real service connections require your own installation.
+
+To run the full demo locally with the real planner, from the project directory with Docker installed, run:
 
 ```sh
 docker build -t kwattson .

@@ -51,6 +51,7 @@ import { Wordmark } from './components/Brand';
 const Plan = lazy(() => import('./pages/Plan'));
 const History = lazy(() => import('./pages/History'));
 const Settings = lazy(() => import('./pages/settings/Settings'));
+const DemoBanner = import.meta.env.MODE === 'demo' ? lazy(() => import('./demo/DemoBanner')) : null;
 
 const NAV = [
   { key: 'overview', label: 'Overview', Icon: DashboardRounded },
@@ -211,9 +212,8 @@ function Shell({ session, onSignedOut, onRefresh }: { session: Session; onSigned
             {status && <ModeChip automatic={automatic} paused={automatic && (!!status.guards?.length || !!status.control_retry)} />}
             {automatic && ctx.can('member') && (
               <Button variant="contained" color="error" size="small" startIcon={<StopCircleRounded />} onClick={() => void stop()} disabled={stopBusy}
-                sx={{ whiteSpace: 'nowrap' }}>
+                aria-label="Stop automatic control" sx={{ whiteSpace: 'nowrap', minWidth:{xs:40,sm:64}, '& .MuiButton-startIcon':{mr:{xs:0,sm:1},ml:0} }}>
                 <Box component="span" sx={{ display: { xs: 'none', sm: 'inline' } }}>Stop automatic control</Box>
-                <Box component="span" sx={{ display: { xs: 'inline', sm: 'none' } }}>Stop</Box>
               </Button>
             )}
             <Tooltip title="Alerts">
@@ -229,6 +229,7 @@ function Shell({ session, onSignedOut, onRefresh }: { session: Session; onSigned
         </AppBar>
 
         <Container component="main" id="main" tabIndex={-1} maxWidth="lg" sx={{ pt: { xs: 2.5, md: 4 }, outline: 'none' }}>
+          {DemoBanner && <Suspense fallback={null}><DemoBanner /></Suspense>}
           <Suspense fallback={<LoadingBlock height={420} />}>
             {page === 'overview' && <Overview />}
             {page === 'plan' && <Plan />}
@@ -267,7 +268,7 @@ function ModeChip({ automatic, paused }: { automatic: boolean; paused: boolean }
     <Tooltip title={paused ? 'Waiting to resume automatic control' : automatic ? 'kWattson is controlling the battery' : 'kWattson plans and advises; it does not control the battery'}>
       <Chip component="a" href="#/settings/systems" clickable size="small"
         icon={automatic ? <BoltRounded /> : <VisibilityRounded />}
-        label={paused ? 'Auto paused' : automatic ? 'Automatic' : 'Monitoring'}
+        label={<><Box component="span" sx={{display:{xs:'inline',sm:'none'}}}>{paused ? 'Paused' : automatic ? 'Auto' : 'Monitor'}</Box><Box component="span" sx={{display:{xs:'none',sm:'inline'}}}>{paused ? 'Auto paused' : automatic ? 'Automatic' : 'Monitoring'}</Box></>}
         sx={automatic
           ? { bgcolor: '#2DD4BF', color: '#042F2E', '& .MuiChip-icon': { color: '#042F2E' }, '&:hover': { bgcolor: '#5EEAD4' } }
           : { bgcolor: 'rgba(255,255,255,0.10)', color: '#fff', border: '1px solid rgba(255,255,255,0.24)', '& .MuiChip-icon': { color: '#fff' }, '&:hover': { bgcolor: 'rgba(255,255,255,0.18)' } }} />

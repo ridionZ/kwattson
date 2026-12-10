@@ -18,6 +18,11 @@ export class ApiError extends Error {
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown } = {}): Promise<T> {
   const method = opts.method ?? 'GET';
+  // Static Pages builds never contact an API server or hardware provider.
+  if (import.meta.env.MODE === 'demo') {
+    const { demoApi } = await import('../demo/api');
+    return demoApi(path, method, opts.body) as T;
+  }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (UNSAFE.has(method) && csrf) headers['X-CSRF-Token'] = csrf;

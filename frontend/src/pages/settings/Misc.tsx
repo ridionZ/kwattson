@@ -42,7 +42,7 @@ export default function Misc({ section, label, sub: subsection }: { section: str
     home: 'Where you are, your grid connection and what you pay.',
     planning: 'How cautious the plan is and what it assumes about your home.',
     connections: 'Tokens for Home Assistant and devices that push readings.',
-    data: 'Your data stays on this server. Export it or see who changed what.',
+    data: import.meta.env.MODE === 'demo' ? 'Sample data and changes stay in this browser.' : 'Your data stays on this server. Export it or see who changed what.',
   };
   return (
     <Box>
@@ -134,6 +134,7 @@ function LocationSearch({ choose }: { choose: (patch: any) => void }) {
       setMessage('Location and time zone filled in. Review them and save below.');
     } catch (e) { choose(coords); setMessage(errorText(e)); } finally { setBusy(false); }
   }
+  if (import.meta.env.MODE === 'demo') return <Alert severity="info" sx={{mb:3}}>Use “Use my location” in the demo banner, or enter coordinates below. Address search needs a self-hosted installation.</Alert>;
   return <Box sx={{ mb: 3 }}>
     <Box component="form" onSubmit={search} sx={{ display: 'flex', gap: 1, alignItems: 'flex-start' }}>
       <TextField fullWidth label="Address, suburb or postcode" value={query} disabled={busy} onChange={e => { setQuery(e.target.value); setMatches([]); }}
@@ -590,7 +591,13 @@ function DataPrivacy() {
           <TextField select label="Period" value={days} onChange={(e) => setDays(Number(e.target.value))} sx={{ maxWidth: { sm: 200 } }}>
             {[30, 90, 180, 365, 3650].map((d) => <MenuItem key={d} value={d}>{d === 3650 ? 'Everything' : `Last ${d} days`}</MenuItem>)}
           </TextField>
-          <Button variant="contained" startIcon={<DownloadRounded />} href={`/api/export?days=${days}`} download>Download export</Button>
+          {import.meta.env.MODE === 'demo' ? <Button variant="contained" startIcon={<DownloadRounded />} onClick={async () => {
+            const data = await get('/api/demo/export');
+            const url = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+            const link = document.createElement('a');link.href=url;link.download='kwattson-simulated-demo.json';link.click();
+            setTimeout(()=>URL.revokeObjectURL(url),1000);
+          }}>Download sample data</Button>
+            : <Button variant="contained" startIcon={<DownloadRounded />} href={`/api/export?days=${days}`} download>Download export</Button>}
         </Stack>
       </Section>
       <Section title="Retention">

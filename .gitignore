@@ -40,6 +40,7 @@ HANDOVER.md
 # Front-end build tooling
 node_modules/
 frontend/*/dist/
+frontend/dist-demo/
 
 # Large optional skill installed by tools/install-skills.sh
 .claude/skills/modern-web-guidance/
