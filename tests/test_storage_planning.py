@@ -154,3 +154,37 @@ def test_compact_samples_raw_payloads_per_device_and_slot(db, settings):
     db.save_settings(settings)
     db.raw('system:a', {'minute': 32}, stamp(NOW + timedelta(minutes=32)))
     assert db.one('SELECT count(*) n FROM raw_readings')['n'] == 5
+
+
+def test_review_checks_falling_bias_against_latest_solve(db, settings, monkeypatch):
+    fid = db.execute('INSERT INTO forecasts(created_at,version,model) VALUES(?,?,?)',
+                     (stamp(NOW), 'test', encode({'house_bias_kw': 1.5})))
+    result = optimizer.plan(db, settings, fid, sunny_points(NOW), {}, now=NOW, initial={'main': 20})
+    candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
+    candidate['summary'] = decode(candidate['summary'])
+    plans.consider(db, settings, None, candidate, NOW)
+    monkeypatch.setattr(forecast, 'recent_house_bias_kw', lambda *_: 1.6)
+    assert plans.check_current(db, settings, NOW + timedelta(minutes=15))
+    monkeypatch.setattr(forecast, 'recent_house_bias_kw', lambda *_: 0)
+    assert not plans.check_current(db, settings, NOW + timedelta(minutes=30))
+
+
+def test_free_energy_recovery_can_bypass_saving_threshold(db, settings):
+    from conftest import solarmax
+    from copy import deepcopy
+    settings = solarmax(settings)
+    settings.systems[0].controllable = True
+    settings.forecast.plan_change_aud = 20
+    now = NOW.replace(hour=11, minute=10)
+    result = optimizer.plan(db, settings, 0, sunny_points(now, hours=24, peak_kw=0), {},
+                            now=now, initial={'main': 8}, overrides=[])
+    candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
+    candidate['summary'] = decode(candidate['summary'])
+    rows = plans.intervals(db, result['id'])
+    old = deepcopy(rows)
+    for row in old:
+        if row['buy_rate'] == 0:
+            row['systems']['main']['command'] = dict(mode='self_use', power_kw=0)
+    gain, protect = plans.economics(db, settings, candidate, candidate, old, rows, now)
+    assert 0 <= gain < settings.forecast.plan_change_aud
+    assert protect

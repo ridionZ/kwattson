@@ -46,11 +46,11 @@ from scipy.sparse import lil_matrix
 
 from .config import Settings, stamp, utcnow
 from .db import Database, encode
-from .dispatch import overnight_need, split_points
+from .dispatch import house_reserves, overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.15'
+VERSION = 'milp-dc-coupled-v1.16'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -213,9 +213,9 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float], *, p
             b = s.battery
             eta = math.sqrt(b.round_trip_efficiency)
             d = per[s.id]
-            floor = b.reserve_pct
+            floor = b.inverter_floor_pct()
             if mode == 'force_discharge':
-                floor = max(floor, action.get('target_soc') or floor, action.get('min_soc') or floor)
+                floor = max(b.reserve_pct, action.get('target_soc') or floor, action.get('min_soc') or floor)
             available = max(0.0, (soc[s.id] - floor / 100 * b.capacity_kwh) * eta)
             demand = load
             if mode == 'force_discharge':
@@ -268,6 +268,45 @@ def _tiered(tiers, amount, used, export=False):
 
 
 # --------------------------------------------------------------- planner
+def free_charge_limits(settings, points, prices, baseline):
+    """Mark zero-price blocks covered even at full site import, including cloudy hours."""
+    maximum_import = defaultdict(float)
+    for point, price in zip(points, prices):
+        tier = price['imports'][0]
+        if tier['group']:
+            maximum_import[tier['group']] += settings.site.grid_import_kw * point['hours']
+    for price in prices:
+        tier = price['imports'][0]
+        price['free_top_up'] = price['buy'] == 0 and (
+            not tier['group'] or maximum_import[tier['group']] <= tier['limit'] + EPS)
+
+    # For a single DC hybrid, work backwards from each buffered cutoff. Only
+    # defer charging if the remaining free slots can recover the energy.
+    systems = settings.active_systems()
+    if len(systems) != 1 or systems[0].coupling != 'dc' or not systems[0].battery:
+        return
+    system = systems[0]
+    battery = system.battery
+    remaining = 0.0
+    short = None
+    for point, price, ordinary in reversed(list(zip(points, prices, baseline))):
+        if not price['free_top_up'] or not point['charge_allowed']:
+            remaining = 0.0
+            short = None
+            continue
+        if short is None:
+            short = ordinary['soc'][system.id] < battery.capacity_kwh * (battery.max_soc_pct - 1) / 100
+        if not short:
+            continue
+        h = point['hours']
+        pv = point['solar_by_system'].get(system.id, 0)
+        available = max(0, pv + settings.site.grid_import_kw * h - point['load_kwh'])
+        limit = min(battery.charge_kw * h, available)
+        price['free_charge_limit'] = limit
+        price['free_charge_later'] = remaining
+        remaining += limit * math.sqrt(battery.round_trip_efficiency)
+
+
 def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict], forecast_model: dict,
          now: datetime | None = None, initial: dict[str, float] | None = None, overrides: list[dict] | None = None,
          store: bool = True) -> dict:
@@ -276,6 +315,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
     points = split_points(settings, points)
     prices = price_points(settings, points)
     overnight = overnight_need(points, settings)
+    house = house_reserves(points, prices, settings)
     battery_capacity = settings.battery_kwh()
     capacity = battery_capacity or 1
     used = allowance_used(db, settings, now)
@@ -309,6 +349,8 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 allowance_limits[tier['group']] = limit
                 tier['limit'] = limit
 
+    baseline = self_use(settings, points, prices, initial, allowance=used)
+    free_charge_limits(settings, points, prices, baseline)
     final = [p['buy'] for p, pt in zip(prices, points) if pt['lead_minutes'] >= max(0, (points[-1]['lead_minutes'] - 24 * 60))]
     terminal_value = settings.forecast.terminal_value_factor * float(np.quantile(final, 0.2)) if final else 0.0
 
@@ -333,7 +375,8 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
         y_import = m.var(lo=0, hi=1, integer=True)
         night = overnight[i]
         sale = None
-        if battery_capacity and p['export_allowed'] and night is not None and not no_battery_export:
+        if (battery_capacity and p['export_allowed'] and night is not None and not no_battery_export
+                and not p.get('ev_charging') and p['ev_kwh'] <= .1 * h):
             sale = m.var(integer=True, hi=1)
         m.add({**{j: 1 for j in v['imp']}, y_import: -settings.site.grid_import_kw * h}, hi=0)
         m.add({**{j: 1 for j in v['exp']}, y_import: settings.site.export_kw * h}, hi=settings.site.export_kw * h)
@@ -358,10 +401,23 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 sv['pv_bat'] = m.var(hi=pv)
                 # Grid top-up shares the DC charge limit with PV. It is not capped
                 # by the PV-to-AC rating; the house import is a separate flow.
-                sv['grid_bat'] = m.var(hi=b.charge_kw * h if p['charge_allowed'] else 0)
+                grid_limit = min(b.charge_kw, s.ac_kw) if s.coupling == 'ac' else b.charge_kw
+                sv['grid_bat'] = m.var(hi=grid_limit * h if p['charge_allowed'] else 0)
+                if house[i] is not None:
+                    demand, uncertainty = house[i]
+                    margin = min(settings.forecast.overnight_buffer_pct / 100, uncertainty / (capacity * eta))
+                    sv['house_floor_pct'] = max(b.reserve_pct, reserve_boost) + 100 * (demand / (capacity * eta) + margin)
                 sv['dis'] = m.var(cost=b.wear_cents_per_kwh / 100, hi=0 if hold else min(b.discharge_kw, s.ac_kw) * h)
                 # Never plan below the current level if already under the floor (no invented energy).
                 sv['soc'] = m.var(lo=min(floor, start), hi=max(ceiling, start))
+                if 'free_charge_limit' in price:
+                    # Allow one percentage point for whole-percent device resolution.
+                    required = ceiling - .01 * b.capacity_kwh - price['free_charge_later']
+                    if required > 0:
+                        full_rate = m.var(integer=True, hi=1)
+                        m.add({sv['soc']: 1, full_rate: required}, lo=required)
+                        m.add({sv['pv_bat']: 1, sv['grid_bat']: 1,
+                               full_rate: -price['free_charge_limit']}, lo=0)
                 # Weight elapsed hours, not the number of tariff-split intervals.
                 early_storage[sv['soc']] = -h * math.exp(-p['lead_minutes'] / (24 * 60))
                 y = m.var(lo=0, hi=1, integer=True)
@@ -427,7 +483,6 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 early_fill_applied = True
         m.cost = financial_cost.tolist()
     solve_seconds = round(time.monotonic() - began, 3)
-    baseline = self_use(settings, points, prices, initial)
     intervals = []
     if x is not None:
         x = np.maximum(x, 0)
@@ -451,7 +506,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 g = lambda k: float(x[sv[k]]) if k in sv else 0.0
                 per[s.id] = dict(pv_ac=g('pv_ac'), pv_bat=g('pv_bat'), grid_bat=g('grid_bat'), dis=g('dis'), curt=g('curt'),
                                  soc_kwh=g('soc'), soc_pct=g('soc') / s.battery.capacity_kwh * 100 if s.battery else None,
-                                 export_floor_pct=sv.get('export_floor_pct'))
+                                 export_floor_pct=sv.get('export_floor_pct'), house_floor_pct=sv.get('house_floor_pct'))
             intervals.append(dict(p=p, price=price, imp=imp, exp=exp, cost=cost, systems=per, base=base,
                                   overnight_ev_kwh=night.planned_ev_kwh if night else 0.0))
         solver = 'HiGHS MILP'
@@ -464,7 +519,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
             intervals.append(dict(p=p, price=price, imp=base['import_kwh'], exp=base['export_kwh'], cost=base['cost'], systems=per, base=base))
         solver = 'self-use fallback'
 
-    label_actions(settings, intervals)
+    label_actions(settings, intervals, owner_hold=hold)
     end_plan = sum(intervals[-1]['systems'][s.id]['soc_kwh'] for s in systems if s.battery) if intervals else 0
     end_base = sum(baseline[-1]['soc'].values()) if baseline else 0
     plan_cash = sum(r['cost'] for r in intervals)
@@ -534,11 +589,12 @@ def flatten(r: dict) -> dict:
 
 
 # ------------------------------------------------------------ explanations
-def label_actions(settings: Settings, intervals: list[dict]):
+def label_actions(settings: Settings, intervals: list[dict], *, owner_hold=False):
     """Turn each interval's solution into vendor-neutral commands and a plain reason."""
     systems = settings.active_systems()
     capacity = settings.battery_kwh() or 1
     for i, r in enumerate(intervals):
+        unlimited_free = r['price'].get('free_top_up', r['price']['buy'] == 0)
         h = r['p']['hours']
         commands = {}
         ac_charge = sum(d['grid_bat'] for d in r['systems'].values())
@@ -558,35 +614,45 @@ def label_actions(settings: Settings, intervals: list[dict]):
                                  and d['pv_bat'] > 0.1 * h and d['pv_ac'] + 0.05 * h < r['p']['load_kwh'])
             # The planning reserve is a target, not a level to sell through. Near it,
             # cover the house and keep the margin for a forecast that was too low.
-            near_reserve = d['soc_pct'] <= max(b.reserve_pct + 2, b.inverter_floor_pct() + 3)
+            start_kwh = d['soc_kwh'] - (d['pv_bat'] + d['grid_bat']) * math.sqrt(b.round_trip_efficiency)
+            near_reserve = min(d['soc_pct'], start_kwh * 100 / b.capacity_kwh) <= max(b.reserve_pct + 2, b.inverter_floor_pct() + 3)
+            car_charging = r['p'].get('ev_charging', False) or r['p'].get('ev_kwh', 0) > .1 * h
+            d['ev_charging'] = car_charging
             if grid_charge > 0.1 * h or solar_for_battery:
                 mode = 'force_charge'
-            elif (not near_reserve and d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None):
+            elif (not near_reserve and not car_charging and d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None):
                 mode = 'force_discharge'
-            elif (not near_reserve and r['exp'] > 0.1 * h and room > 0.5
+            elif (not near_reserve and not car_charging and r['exp'] > 0.1 * h and room > 0.5
                   and d['pv_bat'] < min(b.charge_kw * h, room) - 0.1 * h):
                 mode = 'export_priority'
-            elif d['dis'] < 0.02 * h and r['imp'] > 0.1 * h and d['soc_pct'] > b.reserve_pct + 1:
+            elif owner_hold:
                 mode = 'hold'
             else:
                 mode = 'self_use'
-            # Paid ForceCharge power is only the planned grid-to-battery flow.
-            # Adding the PV would make the inverter import that power. A free
-            # window is different: command the battery charge limit so PV fills
-            # it first and the grid tops up whatever is left, while the house
-            # stays on the grid. A small fdPwr leaves the inverter in a trickle.
-            power = grid_charge / h if mode == 'force_charge' else d['dis'] / h if mode == 'force_discharge' else 0.0
+            power = d['dis'] / h if mode == 'force_discharge' else 0.0
             target = round(d['soc_pct'], 1)
-            if mode == 'force_charge' and r['price']['buy'] <= EPS:
-                power = b.charge_kw
-                target = b.max_soc_pct
-            elif mode == 'force_charge':
-                power = min(power, b.charge_kw)
+            if mode == 'force_charge':
+                power = min(grid_charge / h, b.charge_kw)
+                if unlimited_free:
+                    power = min(b.charge_kw, s.ac_kw) if s.coupling == 'ac' else b.charge_kw
+                    target = b.max_soc_pct
                 power = math.floor(power * 100 + EPS) / 100
+            elif mode == 'hold':
+                target = None  # Only a measured level can authorise an owner hold.
             if mode == 'force_discharge':
                 target = max(target, math.ceil(d['export_floor_pct'] * 10 - EPS) / 10)
             commands[s.id] = dict(mode=mode, power_kw=round(power, 2), target_soc=target)
             d['command'] = commands[s.id]  # stored with the decision; control.py executes exactly this
+        # The command limits grid top-up. PV adds to it on the DC bus.
+        # Share remaining connection capacity after house and EV demand.
+        if unlimited_free:
+            charging = [c for c in commands.values() if c['mode'] == 'force_charge']
+            total = sum(c['power_kw'] for c in charging)
+            high_load = r['p'].get('house_p90', 0) + r['p'].get('ev_kwh', 0)
+            headroom = max(0, settings.site.grid_import_kw - max(r['p']['load_kwh'], high_load) / h)
+            if total > headroom:
+                for command in charging:
+                    command['power_kw'] = math.floor(command['power_kw'] * headroom / total * 100 + EPS) / 100
         order = ['force_charge', 'force_discharge', 'export_priority', 'hold', 'self_use']
         action = min((c['mode'] for c in commands.values()), key=order.index, default='self_use')
         r['action'] = action
@@ -632,11 +698,7 @@ def explain(settings: Settings, intervals: list[dict], i: int, action: str) -> s
                 'the financial plan accounts for later charging, export limits and battery wear. '
                 'Battery headroom is retained only when it improves that result.')
     if action == 'hold':
-        expensive = max(later, key=lambda x: x['price']['buy'], default=None)
-        if expensive and expensive['price']['buy'] > price['buy']:
-            return (f"Keep the battery for {expensive['price']['label'].lower()} imports at {_cents(expensive['price']['buy'])}; "
-                    f"grid power now costs {_cents(price['buy'])}.")
-        return 'Keep stored energy for later; using it now is worth less than the battery wear.'
+        return 'Keep the current battery level for the requested hold.'
     if r['p'].get('planned_ev_kwh', 0) > EPS:
         return 'Normal self-use includes the EV charge you have planned for this time.'
     if r['exp'] > 0.05 and sum(d['curt'] for d in r['systems'].values()) > 0.05:

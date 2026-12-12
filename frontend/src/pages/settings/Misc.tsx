@@ -442,7 +442,7 @@ function Planning() {
             <NumField label="Tariff window buffer" unit="min" value={v.tariff_buffer_minutes} onChange={(x) => set({ tariff_buffer_minutes: x })} min={0} max={30} step={1}
               help="Start battery charging or export this many minutes into a better rate, and stop this many minutes before it ends." />
             <NumField label="Maximum overnight buffer" unit="pp" value={v.overnight_buffer_pct} onChange={(x) => set({ overnight_buffer_pct: x })} min={0} max={20}
-              help="Extra battery reserve for uncertain overnight use, above the minimum reserve and expected household demand through 6 am." />
+              help="Extra room for forecast errors on top of the planning reserve and expected demand until cheaper grid power returns." />
             <NumField label="End-of-plan value" value={v.terminal_value_factor} onChange={(x) => set({ terminal_value_factor: x })} min={0} max={1.5}
               help="How much energy left in the battery at the end of the plan is worth, as a share of future prices. Lower lets the plan use the battery more freely; higher keeps more in reserve." />
             <NumField label="Minimum saving to replace a plan" unit="$" value={v.plan_change_aud ?? 0.5} onChange={(x) => set({ plan_change_aud: x })} min={0.01} max={20}

@@ -71,14 +71,11 @@ def check_current(db, settings, now):
                 return False
     # A run of load misses should rebuild the near-term plan, not wait for the hourly solve.
     bias = forecast.recent_house_bias_kw(db, settings, now)
-    if abs(bias) >= 0.75:
-        decision = db.one('SELECT forecast_id FROM decisions WHERE id=?', (active.get('decision_id'),))
-        stored = None
-        if decision:
-            row = db.one('SELECT model FROM forecasts WHERE id=?', (decision['forecast_id'],))
-            stored = decode(row['model']).get('house_bias_kw') if row else None
-        if stored is None or abs(float(stored) - bias) >= 0.75:
-            return False
+    solved = db.one("SELECT json_extract(f.model, '$.house_bias_kw') AS bias "
+                    "FROM decisions d JOIN forecasts f ON f.id=d.forecast_id WHERE d.id=?",
+                    (active['candidate_id'],))
+    if abs(bias - ((solved or {}).get('bias') or 0)) >= .75:
+        return False
     # Do not overwrite a concurrent invalidation or a newly adopted decision.
     with db.connect() as c:
         result = c.execute("UPDATE meta SET value=? WHERE key='active_plan' AND value=?",
@@ -223,20 +220,38 @@ def economics(db, settings, previous, candidate, old_rows, new_rows, now):
                     cmd = schedules.current(program[system.id], start)
                     if cmd:
                         step[system.id] = vars(cmd)
-                        floor = row['systems'][system.id].get('export_floor_pct')
+                        flow = row['systems'][system.id]
+                        floor = flow.get('export_floor_pct')
+                        if index == 0 and cmd.mode == 'export_priority':
+                            # A stale feed-in block must not survive a reserve
+                            # shortfall or newly forecast EV demand.
+                            if (flow.get('command') or {}).get('mode') != 'export_priority' and (
+                                    flow.get('soc_pct', 100) <= system.battery.reserve_pct + 2
+                                    or flow.get('ev_charging')):
+                                unsafe = True
                         if index == 0 and cmd.mode == 'force_discharge' and (
                                 floor is None or (cmd.target_soc or 0) + .1 < floor):
                             unsafe = True
                 actions[index].append(step)
     prices = optimizer.price_points(settings, points)
     allowance = {(u['day'], u['plan'], u['index']): u['used_kwh'] for u in candidate['summary'].get('allowance_used', [])}
-    def objective(program):
-        replay = optimizer.self_use(settings, points, prices, initial, programs=program, allowance=allowance)
+    def objective(replay):
         cash = sum(r['cost'] for r in replay)
         wear = optimizer.discharge_wear(settings, replay)
         stored_value = sum(replay[-1]['soc'].values()) * candidate['summary']['terminal_value_per_kwh']
         return cash + wear - stored_value
-    return objective(actions[0]) - objective(actions[1]), unsafe
+    old, new = [optimizer.self_use(settings, points, prices, initial, programs=program, allowance=allowance)
+                for program in actions]
+    gain = objective(old) - objective(new)
+    # A routine saving threshold can otherwise leave the battery short even
+    # when the replacement stores materially more free energy at no extra cost.
+    for i, price in enumerate(prices):
+        if price['buy'] != 0 or (i + 1 < len(prices) and prices[i + 1]['buy'] == 0):
+            continue
+        extra = sum(new[i]['soc'].values()) - sum(old[i]['soc'].values())
+        if gain >= 0 and extra >= settings.forecast.plan_change_kwh:
+            unsafe = True
+    return gain, unsafe
 
 
 def consider(db, settings: Settings, previous, candidate, now):
@@ -256,7 +271,7 @@ def consider(db, settings: Settings, previous, candidate, now):
             gain, unsafe = economics(db, settings, previous, candidate, old_rows, new_rows, now)
             adopt_economic = gain >= settings.forecast.plan_change_aud
             comparison.update(expected_gain_aud=round(gain, 4), significant=unsafe or adopt_economic,
-                              reason=('Updated export reserve' if unsafe else 'Lower replayed schedule cost' if adopt_economic
+                              reason=('Protect household reserve or recover free charging' if unsafe else 'Lower replayed schedule cost' if adopt_economic
                                       else 'Expected saving below adoption threshold'))
     adopt = (valid and comparison['significant']) or previous is None
     summary = {**candidate['summary'], 'adopted': adopt, 'adoption': comparison}

@@ -27,7 +27,7 @@ COMMAND_MINUTES = 20
 RELEASE_RETRY = timedelta(seconds=30)
 CONTROL_RETRY = timedelta(minutes=1)
 READ_BACK_GRACE = timedelta(minutes=10)
-SCHEDULE_FORMAT = 3
+SCHEDULE_FORMAT = 4
 
 
 def commissioning_hash(settings: Settings) -> str:

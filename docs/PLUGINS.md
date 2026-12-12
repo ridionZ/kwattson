@@ -128,7 +128,7 @@ acme = "kwattson_acme:AcmeInverter"
 - Raise `PluginError("short owner-friendly message")` for expected failures. Messages are shown in
   the UI and logs, so **never include tokens, passwords or full URLs** in them.
 - A connection test can return `hardware` beside `reading`: `ac_kw` (AC rating),
-  `capacity_kwh` (reported battery design capacity), `reserve_pct` (reported on-grid reserve),
+  `capacity_kwh` (reported battery design capacity), `hard_floor_pct` (reported on-grid minimum),
   `min_soc_pct` (hardware floor), `scheduler_limit_kw` (AC control limit), and scheduling
   capabilities. `connection.serial` identifies an auto-discovered inverter; `warnings` is a
   list of setup cautions. Return only reported values. Do not present an AC limit as a battery

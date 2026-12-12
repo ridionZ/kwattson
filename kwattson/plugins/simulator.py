@@ -62,9 +62,9 @@ class SimulatedHybrid(SystemPlugin):
         soc = state['soc']
         capacity = battery.capacity_kwh if battery else 0
         room_kw = max(0.0, (battery.max_soc_pct - soc) / 100 * capacity) / max(elapsed_h, 1 / 12) if battery else 0
-        avail_kw = max(0.0, (soc - battery.reserve_pct) / 100 * capacity) / max(elapsed_h, 1 / 12) if battery else 0
+        avail_kw = max(0.0, (soc - battery.inverter_floor_pct()) / 100 * capacity * math.sqrt(battery.round_trip_efficiency)) / max(elapsed_h, 1 / 12) if battery else 0
         charge = discharge = grid_charge = 0.0
-        pv_ac = min(pv, load, self.system.ac_kw)
+        pv_ac = 0 if mode == 'force_charge' else min(pv, load, self.system.ac_kw)
         surplus = pv - pv_ac
         if battery:
             eff = math.sqrt(battery.round_trip_efficiency)
@@ -77,14 +77,14 @@ class SimulatedHybrid(SystemPlugin):
             else:
                 charge = min(surplus, battery.charge_kw, room_kw)
             if mode == 'force_charge':
-                grid_charge = min(battery.charge_kw - charge, room_kw - charge, command['power_kw'] or battery.charge_kw)
+                grid_charge = min(battery.charge_kw - charge, room_kw - charge, command['power_kw'])
                 grid_charge = max(0.0, grid_charge)
             deficit = load - pv_ac
             if mode == 'force_discharge':
                 target = max(battery.reserve_pct, command['target_soc'] or 0)
                 avail_kw = max(0.0, soc - target) / 100 * capacity * eff / max(elapsed_h, 1 / 12)
                 discharge = min(battery.discharge_kw, avail_kw, command['power_kw'] or battery.discharge_kw, self.system.ac_kw - pv_ac)
-            elif mode != 'hold':
+            elif mode not in ('hold', 'force_charge'):
                 discharge = min(deficit, battery.discharge_kw, avail_kw, self.system.ac_kw - pv_ac)
         ac_out = min(self.system.ac_kw, pv - charge + discharge)
         net = load + grid_charge - ac_out

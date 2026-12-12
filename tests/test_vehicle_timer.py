@@ -173,3 +173,13 @@ def test_late_timer_install_waits_for_car_before_alerting_about_start(db, settin
         plugin.start_charging.assert_not_called()
         plugin.set_charge_timer.assert_awaited_once()
     asyncio.run(run())
+
+
+def test_future_conditional_timer_waits_for_live_home_check(db, settings):
+    identity, data, state, plugin, devices, notify = setup(db, settings)
+    data.update(grid_rates=[0], charge_windows=[dict(start=stamp(MIDNIGHT), end=stamp(DEPART), surplus_only=True)])
+    db.execute('UPDATE overrides SET data=? WHERE id=?', (encode(data), identity))
+    reading(db, NOW, 65, False)
+    asyncio.run(ev_charging.monitor(db, settings, devices, notify, NOW))
+    plugin.set_charge_timer.assert_not_called()
+    plugin.start_charging.assert_not_called()

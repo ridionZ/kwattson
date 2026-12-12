@@ -10,6 +10,9 @@ generation when the same meters report valid counters at both ends of a sampling
 The change in each counter gives the energy for that sample span. A span crossing a half-hour
 boundary is apportioned by time. Missing counters, resets and implausible jumps use the
 power-based estimate for that metric. Gaps over 15 minutes remain uncovered.
+Check the exported energy balance and compare counter changes with integrated power before
+inferring stored energy from solar minus load. Battery charge and discharge use power samples.
+Energy counters and power readings can disagree even with full coverage.
 
 - Each enabled system is polled every `site.poll_seconds` (default 2 min on new installs). Readings are stored
   per system (`system_readings`) and combined into a site reading (`site_readings`): PV and battery
@@ -25,7 +28,7 @@ power-based estimate for that metric. Gaps over 15 minutes remain uncovered.
 - EV charging power is taken from the vehicle plugin, or estimated (charger kW) when the car reports
   charging at home (`ev_estimated=1`). It is subtracted from load to learn *house* load.
 
-## 2. Forecast (`forecast.py`, version `profile-temperature-v6+hourly-ratio-v5+ev-session-v5`)
+## 2. Forecast (`forecast.py`, version `profile-temperature-v8+hourly-ratio-v5+ev-session-v5`)
 Weather-enabled plans use forecasts fetched within 24 hours. Within that limit, records older than six hours get a conservative blend of higher load and lower solar. Missing or older hourly records use the fallback. Early accuracy uses the same error calculation as the final daily evaluation, counting only finished half-hours with at least 25 minutes of measurements. The comparison charts use those same complete slots and show delivered solar even when output was limited. Electricity use includes the EV. Battery percentage pairs the original plan’s end-of-slot projection with the recorded site battery level, including in monitoring mode.
 
 **House load**, per half-hour slot:
@@ -90,7 +93,11 @@ energy and reserve. Past intervals are excluded from that remaining battery budg
 automatic schedule can also use surplus-only windows outside the chosen grid rates. Those windows
 must have forecast solar or battery capacity to cover the full configured charger power. At runtime,
 site metering no older than ten minutes, spare discharge capacity and a battery margin above reserve
-are required. The margin covers twelve minutes of maximum discharge (telemetry age plus cloud stop time),
+are required. Each solve protects forecast household demand through the next free window,
+even if the car leaves earlier. The live check uses the latest valid solve and deducts measured
+battery output from apparent surplus before adding eligible discharge capacity. Without a current
+reserve forecast, only spare solar qualifies. Conditional timers wait for a live check before
+installation. The margin covers twelve minutes of maximum discharge (telemetry age plus cloud stop time),
 or 2% of capacity, whichever is greater. This accommodates five-minute inverter cloud telemetry.
 Paid imports above 100 W, insufficient energy, or stale readings pause charging for at least ten
 minutes. Cloud command and meter delays can still allow brief paid imports; this is not a hard
@@ -174,9 +181,11 @@ partial, then half-hours). See the module docstring for the full constraint list
   energy is cheaper to buy back than the export price, after round-trip loss. That window is
   not a fixed 6 am: a 15c sale is kept while the next import is 27c, and released once a free
   or otherwise cheaper interval is reached. The inverter's minimum is a separate hard floor
-  (default 10%), so a short forecast can still run the house instead of importing. The hard
-  floor is the only state of charge written as `minSocOnGrid`. A planned end-of-interval SoC
-  is never written there.
+  (default 10%), so a short forecast can still run the house instead of importing. Automatic self-use writes the hard floor to
+  `minSocOnGrid`. Only an explicit owner hold can temporarily raise it to a measured level.
+  The scheduler restores the hard floor after a hold or an export cutoff. Legacy installations
+  keep the old minimum as the hard floor. A legacy 10% minimum gains a 20% planning reserve.
+  The changed system definition requires commissioning again before automatic control resumes.
   An extra margin uses half the gap between high and typical demand forecasts, capped at four
   battery percentage points by default. Stable hours add less. The export floor applies only
   to selling battery energy. Self-use in the plan can spend retained energy down to the planning
@@ -209,14 +218,20 @@ limit. Power is allocated across batteries within the forecast net import budget
 and short-command dispatch independently reject grid charging without a positive import budget;
 owner-selected temporary overrides remain explicit permissions to use grid power.
 
-Planner v1.15 dispatches a solved interval that imports for the house while PV charges the
-battery as force-charge, even when no extra grid energy goes into the battery. Self-use and
-hold both serve the house from PV first, so that plan was executed as ordinary self-use: the
-free (or otherwise intentional) import never happened and the battery received only the solar
-surplus. Force-charge power stays the extra grid-to-battery flow, which may be zero; the mode
-itself is what moves the house onto the grid. A merged hold keeps the discharge floor from the
-start of the block. Later, higher end-of-interval targets are stored energy arriving from PV,
-not a higher floor for the whole window.
+Planner v1.16 uses ForceCharge when the grid should supply the house while PV charges
+the battery. Measured charge on a DC hybrid can equal PV plus the commanded grid top-up,
+up to the shared battery limit. For a free window fully covered by the remaining allowance,
+the planner budgets for the higher of planned demand and p90 household demand plus EV load.
+It divides remaining grid capacity across charging batteries. A merged free block uses the
+smallest of those limits. For one DC hybrid that self-use would leave short, each step must
+charge at the available rate or keep a finish within one percentage point of the target
+reachable before the buffered free cutoff. Paid and allowance-constrained
+steps use the planned grid top-up. Weather and actual demand can change after scheduling.
+The simulator and adoption replay use the hard floor for ordinary household discharge.
+Scheduled EV demand counts toward the export reserve. The planner avoids forced battery sales
+and feed-in priority while the car is forecast to charge. A charging report from the past
+25 minutes with unknown location also pauses these sales for the next hour of the plan,
+unless the meter rules out home charging. It adds no unverified energy to household load.
 
 Planner v1.12 removes the former import-price-sign restrictions on export dispatch, and accounts for
 wear per battery rather than using the mean wear price across differently sized systems. This is
@@ -228,7 +243,7 @@ load columns alone.
 **Actions** (per system, per interval) derived from the solution:
 `force_charge` (grid charging, or running the house from the grid so solar stays in the battery), `force_discharge` (battery exporting), `export_priority`
 (exporting PV while the battery has room — keeping headroom for PV above the AC limit, FoxESS
-"Feed-in First"), `hold` (importing while the battery has energy), else `self_use`.
+"Feed-in First"), `hold` (owner-requested pause in discharge), else `self_use`.
 Each interval stores a plain-English reason.
 
 **Modelled saving** = self-use baseline cost − plan cost + terminal value × (plan − baseline
@@ -318,6 +333,8 @@ Routine adoption replays both remaining schedules using the candidate load, sola
 charge, tariff tiers and allowance use. It counts import cost, export credit, battery wear and
 terminal energy value. The default minimum expected improvement is $0.50. A higher export
 reserve, missing coverage, a new day or policy change can require replacement independently.
+A replacement can also recover a missed free window if replay shows at least the configured
+energy threshold in extra storage at the end of the window without increasing modelled cost.
 These are estimates of device behaviour. The offline backtest also scores a simple schedule
 that charges during free windows and spreads energy above a 60% floor over premium export
 windows. The 60% floor applies only to this benchmark.
@@ -327,7 +344,9 @@ errors (weight halves about every hour, applied over the next six hours). A run 
 under-forecasts therefore lifts the next plan instead of waiting for the historical profile
 to catch up. Daytime hours use their own cooling coefficient so nights with the
 air-conditioner off do not hide a hot afternoon. The 15-minute plan review rebuilds when
-that bias has moved by about 0.75 kW since the forecast in use.
+that bias has moved by at least 0.75 kW in either direction since the latest solve.
+Only completed, well-covered intervals outside exclusions and holidays count. Each forecast
+records the applied correction so a persistent miss is measured against the original profile.
 
 Forecast corrections for cold-start blending and the solar scale factor run in shadow mode by default. During cold start, observed household
 load in the same hour is pooled with two half-hours of prior weight from the generic shape.

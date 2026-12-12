@@ -44,7 +44,7 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals, solar_limited
 
-LOAD_VERSION = 'profile-temperature-v7'
+LOAD_VERSION = 'profile-temperature-v8'
 SOLAR_VERSION = 'hourly-ratio-v5'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v5'
 WEATHER_PREFERRED_HOURS = 6
@@ -193,7 +193,7 @@ def predict_house(params, settings: Settings, local: datetime, temperature) -> t
         return centre, low, high, 'cold start: typical daily shape (no history yet)', 0
     cdd, hdd = _degree(temperature, settings)
     cool_coef, cool_ref = params.get('b_cool') or 0, params.get('ref_cdd') or 0
-    if cdd and 8 <= local.hour < 22 and params.get('b_cool_day'):
+    if cdd is not None and 8 <= local.hour < 22 and params.get('b_cool_day'):
         cool_coef, cool_ref = params['b_cool_day'], params.get('ref_cdd_day', cool_ref)
     if cdd is not None and (cool_coef or params.get('b_heat')):
         adjust = cool_coef * (cdd - cool_ref) + (params.get('b_heat') or 0) * (hdd - (params.get('ref_hdd') or 0))
@@ -301,8 +301,12 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
         soc = latest['soc'] if fresh and latest['soc'] is not None else vehicle.manual_soc
         from . import home_charging
         home = home_charging.status(db, vehicle, now)
-        charging = bool(fresh and latest['charging'] and home['confirmed'] and now - datetime.fromisoformat(latest['ts']) <= timedelta(minutes=25))
         away_now = home['source'] == 'power_mismatch'
+        # A fresh report with unknown location can pause discretionary sales,
+        # but only confirmed home charging can add kWh to the house forecast.
+        possible = bool(fresh and latest['charging'] and home['source'] not in ('power_mismatch', 'disconnected')
+                        and now - datetime.fromisoformat(latest['ts']) <= timedelta(minutes=25))
+        charging = possible and home['confirmed']
         mine = [o for o in overrides if o['data'].get('vehicle_id') in (None, vehicle.id)]
         session = max((o for o in mine if o['kind'] == 'ev_charge_now'), key=lambda o: o.get('id', 0), default=None)
         force = bool(session and session['data'].get('state') not in ('finished', 'confirmed') and not away_now)
@@ -384,7 +388,7 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
             # Two plans for the same car describe the same load if their intervals overlap.
             total[i] += max(energy, booked_hours * rate)
         info[vehicle.id] = dict(soc=soc, soc_source='live' if fresh and latest['soc'] is not None else 'manual' if soc is not None else 'unknown',
-                                charging=charging, forced=bool(session), per_session_kwh=round(per_session, 2),
+                                charging=charging, possibly_charging=possible, forced=bool(session), per_session_kwh=round(per_session, 2),
                                 planned_charges=[o['id'] for o in saved])
     return total, planned, info
 
@@ -422,8 +426,9 @@ def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> flo
     about every hour. At least two completed slots are required.
     """
     start = now - timedelta(hours=5)
+    excluded = db.rows('SELECT start, end FROM exclusions') + db.rows('SELECT start, end FROM holidays')
     forecasts = {r['ts']: r for r in db.rows(
-        'SELECT * FROM (SELECT p.ts, p.house_kwh, p.hours, '
+        "SELECT * FROM (SELECT p.ts, p.house_kwh, p.hours, json_extract(f.model, '$.bias_kwh') AS bias_kwh, "
         'ROW_NUMBER() OVER (PARTITION BY p.ts ORDER BY f.created_at DESC, f.id DESC) AS recency '
         'FROM forecast_points p JOIN forecasts f ON f.id=p.forecast_id '
         'WHERE p.ts>=? AND p.ts<? AND p.hours=0.5 AND f.created_at<=p.ts) WHERE recency=1',
@@ -431,13 +436,16 @@ def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> flo
     weighted = total = 0.0
     used = 0
     for row in select_intervals(db, stamp(start), stamp(now)):
-        if row['coverage_s'] < 1500:
+        if (row['coverage_s'] < 1500 or _in(excluded, row['ts'])
+                or datetime.fromisoformat(row['ts']) + timedelta(minutes=30) > now):
             continue
         forecast = forecasts.get(row['ts'])
         if not forecast or forecast['hours'] <= 0:
             continue
-        actual_kw = max(0.0, row['load_kwh'] - row['ev_kwh']) / forecast['hours']
-        forecast_kw = forecast['house_kwh'] / forecast['hours']
+        actual_kw = max(0.0, row['load_kwh'] - row['ev_kwh']) * 3600 / row['coverage_s']
+        # Reusing corrected forecasts would make a persistent miss cancel its own correction.
+        applied = decode(forecast['bias_kwh']).get(row['ts'], 0) if forecast['bias_kwh'] else 0
+        forecast_kw = (forecast['house_kwh'] - applied) / forecast['hours']
         age_h = max(0.0, (now - datetime.fromisoformat(row['ts'])).total_seconds() / 3600)
         weight = 0.5 ** age_h
         weighted += weight * (actual_kw - forecast_kw)
@@ -473,8 +481,10 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
         cursor = stop
     ev, planned_ev, ev_info = ev_plan(db, settings, now, slots, holidays, overrides)
 
+    possible_charge = any(v['possibly_charging'] for v in ev_info.values())
     solar_factor = recent_solar_ratio(db, settings, now)
     house_bias_kw = recent_house_bias_kw(db, settings, now)
+    bias_kwh = {}
     trial = {}
     apply = settings.forecast.apply_observed_corrections
     risk = settings.forecast.risk
@@ -489,14 +499,6 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
         temperature = w['temperature'] if w else None
         radiation = w['radiation'] if w else None
         centre, low, high, load_basis, samples = predict_house(load_params, settings, local, temperature)
-        lead_h = max(0.0, (at - now).total_seconds() / 3600)
-        # Full correction on the next interval, about half after two hours, gone after six.
-        bias_kw = house_bias_kw * math.exp(-lead_h / 2.0) if lead_h < 6 else 0.0
-        if abs(bias_kw) >= 0.05:
-            centre = max(0.05, centre + bias_kw)
-            low = max(0.0, low + bias_kw)
-            high = max(low, high + bias_kw)
-            load_basis += f'; recent error {bias_kw:+.2f} kW'
         holiday = next((h for h in holidays if h['start'] <= stamp(at) < h['end']), None)
         if holiday:
             if holiday['load_factor'] is not None:
@@ -518,6 +520,17 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
                     centre = adjusted_house
                     low, high = centre * .6, centre * 1.6
                     load_basis = f'Cold start blended with {count} observed half-hours'
+        lead_h = max(0.0, (at - now).total_seconds() / 3600)
+        bias_kw = house_bias_kw * math.exp(-lead_h / 2.0) if lead_h < 6 else 0.0
+        if not holiday and abs(bias_kw) >= 0.05:
+            change = max(.05 - centre, bias_kw)
+            bias_kwh[stamp(at)] = change * hours
+            centre += change
+            original_house += change
+            adjusted_house += change
+            low = max(0.0, min(centre, low + change))
+            high = max(centre, high + change)
+            load_basis += f'; recent error {change:+.2f} kW'
         original_solar = adjusted_solar = 0.0
         by_system, solar_low, solar_high, solar_basis = {}, 0.0, 0.0, []
         for system in settings.active_systems():
@@ -562,6 +575,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
         points.append(dict(
             ts=stamp(at), hours=hours, lead_minutes=int((at - now).total_seconds() // 60),
             house_kwh=centre * hours, house_p10=low * hours, house_p90=high * hours, ev_kwh=ev[i], planned_ev_kwh=planned_ev[i],
+            ev_charging=possible_charge and at < now + timedelta(hours=1),
             load_kwh=planned_house * hours + ev[i],
             solar_kwh=solar, solar_p10=solar_low, solar_p90=solar_high,
             solar_by_system={k: v * scale for k, v in by_system.items()},
@@ -571,10 +585,11 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
     # The scored centre forecast differs from the risk-adjusted load used by
     # the planner. Preserve both, including deliberate EV demand, for exact
     # offline decision replay without guessing old settings or schedules.
-    planning_inputs = {p['ts']: dict(load_kwh=p['load_kwh'], planned_ev_kwh=p['planned_ev_kwh']) for p in points}
+    planning_inputs = {p['ts']: dict(load_kwh=p['load_kwh'], planned_ev_kwh=p['planned_ev_kwh'],
+                                     ev_charging=p['ev_charging']) for p in points}
     model = dict(version=VERSION, created_at=stamp(now), risk=risk, planning_inputs_version=1,
                  planning_inputs=planning_inputs,
-                 corrections_applied=apply, recent_solar_factor=solar_factor, house_bias_kw=round(house_bias_kw, 3),
+                 corrections_applied=apply, recent_solar_factor=solar_factor, house_bias_kw=round(house_bias_kw, 3), bias_kwh=bias_kwh,
                  weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
                  weather_age_hours=None if weather_age is None else round(weather_age, 2),
                  load=dict((k, v) for k, v in load_params.items() if k not in ('profiles', 'counts', 'bands')),

@@ -264,3 +264,31 @@ def test_recent_load_misses_become_a_fading_bias(db, settings):
     bias = forecast.recent_house_bias_kw(db, settings, now)
     # Actual 4 kW, forecast 1 kW. Recent slots weigh more, so the bias stays near +3 kW.
     assert bias == pytest.approx(3.0, abs=0.4)
+
+    # The same persistent error remains visible once the forecast has caught up.
+    from kwattson.db import encode
+    for point in db.rows('SELECT forecast_id, ts FROM forecast_points'):
+        db.execute('UPDATE forecasts SET model=? WHERE id=?',
+                   (encode({'bias_kwh': {point['ts']: 1.5}}), point['forecast_id']))
+    db.execute('UPDATE forecast_points SET house_kwh=2')
+    assert forecast.recent_house_bias_kw(db, settings, now) == pytest.approx(3)
+    db.execute('INSERT INTO exclusions(start,end,reason) VALUES(?,?,?)',
+               (stamp(now - timedelta(hours=2)), stamp(now), 'missing EV metering'))
+    assert forecast.recent_house_bias_kw(db, settings, now) == 0
+
+
+def test_export_shows_counter_mismatch_without_vendor_fields(db, settings, monkeypatch):
+    import json
+    from kwattson import exports
+    monkeypatch.setattr(exports, 'utcnow', lambda: T0 + timedelta(days=1))
+    for minute in (0, 5):
+        sample = reading(minute, solar=0)
+        sample.extra.update(energy_counters_kwh={'solar_kwh': 120 + minute / 10}, serial='private-value')
+        store_site(db, combine(settings, {'main': sample}))
+    data = list(exports.lines(db, 2))
+    assert 'private-value' not in ''.join(data)
+    rows = [json.loads(line) for line in data]
+    assert [r['energy_counters_kwh'] for r in rows if r['type'] == 'site_readings'] == [
+        {'solar_kwh': 120}, {'solar_kwh': 120.5}]
+    interval = next(r for r in rows if r['type'] == 'intervals')
+    assert interval['balance_residual_kwh'] == pytest.approx(.5)

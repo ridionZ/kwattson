@@ -73,6 +73,35 @@ def _rates(settings: Settings, at: datetime) -> tuple[float, float]:
     return period.import_rate, period.export_rate
 
 
+def usable_solar(point, ac_limits):
+    """Do not fund discretionary discharge with an optimistic PV uplift."""
+    ac = sum(min(kwh, ac_limits[sid] * point['hours'])
+             for sid, kwh in point['solar_by_system'].items() if sid in ac_limits)
+    return min(ac, point['solar_kwh'])
+
+
+def house_reserves(points, prices, settings):
+    """House energy required from the start of each slot until free power returns."""
+    limits = {s.id: s.ac_kw for s in settings.active_systems()}
+    result = [None] * len(points)
+    expected = uncertainty = 0.0
+    has_free = any(p.import_rate <= 0 for t in settings.tariffs if t.status == 'active' for p in t.periods)
+    covered = not has_free
+    for i in reversed(range(len(points))):
+        point = points[i]
+        if prices[i]['buy'] <= 0:
+            expected = uncertainty = 0.0
+            covered = True
+        else:
+            pv = usable_solar(point, limits)
+            demand = max(0, point['house_kwh'] - pv)
+            expected += demand
+            uncertainty += .5 * max(0, point['house_p90'] - pv - demand)
+        if covered:
+            result[i] = (expected, uncertainty)
+    return result
+
+
 def overnight_need(points: list[dict], settings: Settings) -> list[OvernightNeed | None]:
     """Net demand to keep before selling battery energy, until buying it back is cheaper.
 
@@ -82,7 +111,7 @@ def overnight_need(points: list[dict], settings: Settings) -> list[OvernightNeed
     is not treated as spare.
     """
     batteries = [s.battery for s in settings.active_systems() if s.battery]
-    eta = min(b.round_trip_efficiency for b in batteries) ** 0.5 if batteries else 0.9
+    efficiency = min((b.round_trip_efficiency for b in batteries), default=0.9)
     ac_limits = {s.id: s.ac_kw for s in settings.active_systems()}
     buys, sells = [], []
     for p in points:
@@ -93,16 +122,16 @@ def overnight_need(points: list[dict], settings: Settings) -> list[OvernightNeed
     for i in range(len(points)):
         if i + 1 >= len(points):
             continue
-        # Replacement costs import/eta stored-kWh per exported kWh. Keep the
+        # Replacing an exported kWh incurs both charge and discharge losses. Keep the
         # battery while that is more expensive than the sale.
-        threshold = sells[i] * eta
+        threshold = sells[i] * efficiency
         energy = uncertainty = planned_ev = 0.0
         for j in range(i + 1, len(points)):
             if buys[j] <= threshold + 1e-9:
                 break
             pj = points[j]
-            solar = sum(min(kwh, ac_limits[sid] * pj['hours']) for sid, kwh in pj['solar_by_system'].items() if sid in ac_limits)
-            ev = pj.get('planned_ev_kwh', 0)
+            solar = usable_solar(pj, ac_limits)
+            ev = max(pj.get('planned_ev_kwh', 0), pj['ev_kwh'])
             central = max(0.0, pj['house_kwh'] + ev - solar)
             upper = max(0.0, pj['house_p90'] + ev - solar)
             energy += central

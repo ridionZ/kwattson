@@ -151,6 +151,12 @@ def home_battery(db, settings, now, deadline, rows):
                 refunded += (battery_export + row.get('_replaced_ev_battery_kwh', 0)) * share * fraction / spec.round_trip_efficiency ** .5
             levels.append(flow['soc_kwh'] + refunded)
         available = min(levels) - reserve
+        # The house still needs energy after an early departure.
+        if 'house_floor_pct' in flows[0]:
+            floor = flows[0]['house_floor_pct']
+            if floor is None:
+                continue
+            available = min(available, levels[0] - floor * spec.capacity_kwh / 100)
         if available > 0:
             assets.append((system, available * spec.round_trip_efficiency ** .5 * .8))
     return assets
@@ -391,33 +397,53 @@ def grid_allowed_now(db, settings, now, allowed):
     return rate in allowed
 
 
+def current_house_floors(db, settings, now):
+    """Use the latest verified solve even when a small saving kept the old schedule."""
+    active = db.meta('active_plan', {})
+    if not active.get('valid') or not active.get('solved_at'):
+        return {}
+    if not timedelta(0) <= now - datetime.fromisoformat(active['solved_at']) <= timedelta(hours=1):
+        return {}
+    if active.get('candidate_policy') != plans.policy(db, settings, now):
+        return {}
+    row = db.one('SELECT ts, hours, systems FROM decision_intervals WHERE decision_id=? AND ts<=? '
+                 'ORDER BY ts DESC LIMIT 1', (active['candidate_id'], stamp(now)))
+    if not row or datetime.fromisoformat(row['ts']) + timedelta(hours=row['hours']) <= now:
+        return {}
+    return {sid: flow.get('house_floor_pct') for sid, flow in decode(row['systems']).items()}
+
+
 def home_energy_available(db, settings, vehicle, now):
-    """Surplus-only charging may use solar already being exported, not the house battery."""
+    """Require spare solar or battery energy beyond the next free-window reserve."""
     site = db.latest_site()
     if (not site or not timedelta(0) <= now - datetime.fromisoformat(site['ts']) <= SURPLUS_READING_WINDOW
             or site['fault'] or site['import_kw'] is None or site['import_kw'] > .1):
         return False
-    # Only power already being exported counts as spare. Battery energy above
-    # the planning reserve is for the house overnight, not for the car.
+    floors = current_house_floors(db, settings, now)
+    # Remove battery output before counting exports or an already-running car.
+    # Otherwise a forced sale or the car's own discharge looks like spare solar.
     spare = site['export_kw'] or 0
-    unsafe_discharge = 0
+    manual = db.meta('battery_manual', {})
     for system in settings.active_systems():
         battery = system.battery
-        live = db.latest_system(system.id) if battery else None
-        if (not live or live['soc'] is None or live['fault']
-                or not timedelta(0) <= now - datetime.fromisoformat(live['ts']) <= SURPLUS_READING_WINDOW):
+        if not battery:
             continue
-        manual = db.meta('battery_manual', {}).get(system.id)
-        reserve = battery.reserve_pct
-        if manual and manual['end'] > stamp(now) and manual['mode'] == 'force_discharge':
-            reserve = max(reserve, manual.get('target_soc') or 0)
-        if live['soc'] <= reserve + 2:
-            unsafe_discharge += live['discharge_kw'] or 0
-    # The current car load is already included in the meter, so it need not be
-    # supplied twice when checking a session that is underway.
+        live = db.latest_system(system.id)
+        if (not live or live['fault'] or live['discharge_kw'] is None or not live['time_verified']
+                or not timedelta(0) <= now - datetime.fromisoformat(live['ts']) <= SURPLUS_READING_WINDOW):
+            return False
+        spare -= live['discharge_kw']
+        floor = floors.get(system.id)
+        if floor is None or live['soc'] is None or live['charge_kw'] or (manual.get(system.id) or {}).get('end', '') > stamp(now):
+            continue
+        maximum = min(battery.discharge_kw, max(0, system.ac_kw - (live['pv_kw'] or 0)))
+        margin = max(.02 * battery.capacity_kwh, maximum * (SURPLUS_READING_WINDOW.total_seconds() + 120) / 3600)
+        energy = (live['soc'] - max(floor, battery.reserve_pct)) / 100 * battery.capacity_kwh
+        if energy * battery.round_trip_efficiency ** .5 > margin:
+            spare += maximum
     car = recent_reading(db, vehicle, now)
     supplied = (car['charge_kw'] or vehicle.charger_kw) if car and car['charging'] == 1 else 0
-    return spare + max(0, supplied - unsafe_discharge) >= vehicle.charger_kw
+    return spare + supplied >= vehicle.charger_kw
 
 
 def surplus_permission(db, settings, vehicle, data, window, live, now):
@@ -550,6 +576,9 @@ async def run_schedule(db, settings, vehicle, session, devices, notify, now, awa
         if vehicle_timer.supported(device, vehicle):
             ended = reached or cancelled or invalid_tariff or now >= deadline
             candidate = next((w for w in windows if w['end'] > now_stamp), None)
+            # Only arm a conditional timer after the live surplus check passes.
+            if candidate and candidate.get('surplus_only') and not window:
+                candidate = None
             if not ended and (not window or should_charge) and candidate:
                 # Never install tomorrow's repeating time before today's occurrence has passed.
                 if datetime.fromisoformat(candidate['start']) - now < timedelta(days=1):
