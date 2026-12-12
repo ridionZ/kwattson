@@ -28,7 +28,7 @@ Energy counters and power readings can disagree even with full coverage.
 - EV charging power is taken from the vehicle plugin, or estimated (charger kW) when the car reports
   charging at home (`ev_estimated=1`). It is subtracted from load to learn *house* load.
 
-## 2. Forecast (`forecast.py`, version `profile-temperature-v8+hourly-ratio-v5+ev-session-v5`)
+## 2. Forecast (`forecast.py`, version `profile-temperature-v9+hourly-ratio-v5+ev-session-v5`)
 Weather-enabled plans use forecasts fetched within 24 hours. Within that limit, records older than six hours get a conservative blend of higher load and lower solar. Missing or older hourly records use the fallback. Early accuracy uses the same error calculation as the final daily evaluation, counting only finished half-hours with at least 25 minutes of measurements. The comparison charts use those same complete slots and show delivered solar even when output was limited. Electricity use includes the EV. Battery percentage pairs the original plan’s end-of-slot projection with the recorded site battery level, including in monitoring mode.
 
 **House load**, per half-hour slot:
@@ -348,6 +348,18 @@ that bias has moved by at least 0.75 kW in either direction since the latest sol
 Only completed, well-covered intervals outside exclusions and holidays count. Each forecast
 records the applied correction so a persistent miss is measured against the original profile.
 
+In v1.17 the 15-minute review also requests a new solve when the hot or cold demand
+signal turns on or off. Both of the last two consecutive completed half-hours must exceed
+the uncorrected forecast by at least 0.5 kW after subtracting recorded EV use. The last
+one must have ended within 45 minutes. Weather data fetched in the past 24 hours must show
+at least 8°C above the cooling base or 7°C below the heating base in the last eight hours
+or next three hours (32°C or 10°C with default bases). These thresholds are heuristics.
+For the next six hours, except during holidays, use conservative demand and solar ranges
+even on an optimistic site. Carry forward at least the smaller of the two misses, capped
+at 4 kW, tapering linearly to zero in six hours. The next solve checks the conditions again.
+The model records `demand_weather` and the interval load explanation identifies the change.
+Unmetered car charging or another sustained load can also activate this protection.
+
 Forecast corrections for cold-start blending and the solar scale factor run in shadow mode by default. During cold start, observed household
 load in the same hour is pooled with two half-hours of prior weight from the generic shape.
 For the next three hours, same-day measured solar divided by the original pre-slot forecast
@@ -447,3 +459,12 @@ allocation before evaluating new windows, avoiding double-counting the same EV e
 - Battery charge taper near 100% and real efficiency are not learned.
 - Demand charges and controlled-load circuits are not modelled.
 - Daylight saving: tariffs are evaluated in the site's local time zone.
+
+
+### Early export cutoff
+
+Automatic control returns the current forced-discharge block to self-use on the first
+verified poll at or below its whole-percent stop. Later scheduled blocks remain in place.
+The stop limits sales. The inverter minimum for household use stays at the hard floor.
+A short import can still occur between polls. A timed hold explicitly requested by the
+owner can temporarily protect the measured battery level.

@@ -292,3 +292,30 @@ def test_export_shows_counter_mismatch_without_vendor_fields(db, settings, monke
         {'solar_kwh': 120}, {'solar_kwh': 120.5}]
     interval = next(r for r in rows if r['type'] == 'intervals')
     assert interval['balance_residual_kwh'] == pytest.approx(.5)
+
+
+@pytest.mark.parametrize('temp,mode', [(35, 'hot'), (8, 'cold'), (23, None)])
+def test_extreme_weather_only_switches_risk_for_sustained_house_load(db, settings, temp, mode):
+    settings.forecast.risk = 'optimistic'
+    for i in range(9):
+        db.execute('INSERT INTO weather_hours VALUES(?,?,?,?,?,?,?)',
+                   (stamp(T0 + timedelta(hours=i)), temp, temp, 600, 0, stamp(T0 - timedelta(hours=1)), i))
+    _, old, _ = forecast.build(db, settings, T0 - timedelta(hours=1))
+    for point in old[:2]:
+        db.execute('INSERT INTO intervals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (point['ts'], 'telemetry', 0, point['house_kwh'] + 1, 0, 0, 0, 0, 0, 40, 0, 1800, 'observed'))
+    _, points, model = forecast.build(db, settings, T0)
+    assert model['demand_weather'] == mode
+    assert model['house_bias_kw'] == pytest.approx(2)
+    if mode:
+        assert points[0]['load_kwh'] > points[0]['house_kwh']
+        assert sum(points[0]['solar_by_system'].values()) <= points[0]['solar_kwh']
+        assert model['bias_kwh'][points[6]['ts']] == pytest.approx(.5)
+        assert mode in points[0]['load_basis']
+    else:
+        assert points[0]['load_kwh'] < points[0]['house_kwh']
+    assert points[12]['load_kwh'] < points[12]['house_kwh']
+    assert points[12]['ts'] not in model['bias_kwh']
+    # One interval of excess house demand plus a metered car is insufficient.
+    db.execute('UPDATE intervals SET ev_kwh=1 WHERE ts=?', (old[1]['ts'],))
+    assert forecast.recent_house_signal(db, settings, T0)[1] is None

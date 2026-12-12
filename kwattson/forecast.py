@@ -44,7 +44,7 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals, solar_limited
 
-LOAD_VERSION = 'profile-temperature-v8'
+LOAD_VERSION = 'profile-temperature-v9'
 SOLAR_VERSION = 'hourly-ratio-v5'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v5'
 WEATHER_PREFERRED_HOURS = 6
@@ -418,7 +418,11 @@ def recent_solar_ratio(db, settings, now):
 
 
 def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> float:
-    """kW to add to the house forecast from recent actual-minus-forecast errors.
+    return recent_house_signal(db, settings, now)[0]
+
+
+def recent_house_signal(db: Database, settings: Settings, now: datetime) -> tuple[float, str | None]:
+    """Return the house load correction and any sustained hot/cold demand.
 
     Each half-hour is otherwise forecast from the historical profile alone, so a
     run of misses (air-conditioning on a hotter afternoon than the profile)
@@ -434,7 +438,7 @@ def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> flo
         'WHERE p.ts>=? AND p.ts<? AND p.hours=0.5 AND f.created_at<=p.ts) WHERE recency=1',
         (stamp(start), stamp(now)))}
     weighted = total = 0.0
-    used = 0
+    errors = {}
     for row in select_intervals(db, stamp(start), stamp(now)):
         if (row['coverage_s'] < 1500 or _in(excluded, row['ts'])
                 or datetime.fromisoformat(row['ts']) + timedelta(minutes=30) > now):
@@ -450,10 +454,28 @@ def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> flo
         weight = 0.5 ** age_h
         weighted += weight * (actual_kw - forecast_kw)
         total += weight
-        used += 1
-    if used < 2 or total <= 0:
-        return 0.0
-    return float(np.clip(weighted / total, -4.0, 4.0))
+        errors[datetime.fromisoformat(row['ts'])] = actual_kw - forecast_kw
+    if len(errors) < 2 or total <= 0:
+        return 0.0, None
+    bias = float(np.clip(weighted / total, -4.0, 4.0))
+    latest = max(errors)
+    previous = latest - timedelta(minutes=30)
+    if (now - latest > timedelta(minutes=75) or min(errors[latest], errors.get(previous, 0)) < .5
+            or not (settings.site.weather_enabled or db.meta('demo_mode', False))):
+        return bias, None
+    # Include recent extremes because a house takes time to cool or warm back up.
+    temps = [r['temperature'] for r in db.rows(
+        'SELECT temperature FROM weather_hours WHERE ts>=? AND ts<=? AND fetched_at>=? AND fetched_at<=? '
+        'AND temperature IS NOT NULL',
+        (stamp(now - timedelta(hours=8)), stamp(now + timedelta(hours=3)),
+         stamp(now - timedelta(hours=WEATHER_MAX_HOURS)), stamp(now)))]
+    if temps and max(temps) >= settings.forecast.cooling_base_c + 8:
+        mode = 'hot'
+    elif temps and min(temps) <= settings.forecast.heating_base_c - 7:
+        mode = 'cold'
+    else:
+        return bias, None
+    return min(4.0, max(bias, min(errors[latest], errors[previous]))), mode
 
 
 def build(db: Database, settings: Settings, now: datetime | None = None) -> tuple[int, list[dict], dict]:
@@ -483,7 +505,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
 
     possible_charge = any(v['possibly_charging'] for v in ev_info.values())
     solar_factor = recent_solar_ratio(db, settings, now)
-    house_bias_kw = recent_house_bias_kw(db, settings, now)
+    house_bias_kw, demand_weather = recent_house_signal(db, settings, now)
     bias_kwh = {}
     trial = {}
     apply = settings.forecast.apply_observed_corrections
@@ -521,7 +543,13 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
                     low, high = centre * .6, centre * 1.6
                     load_basis = f'Cold start blended with {count} observed half-hours'
         lead_h = max(0.0, (at - now).total_seconds() / 3600)
-        bias_kw = house_bias_kw * math.exp(-lead_h / 2.0) if lead_h < 6 else 0.0
+        cautious_load = demand_weather and not holiday and lead_h < 6
+        if cautious_load:
+            # Carry the miss into the evening, tapering to zero by hour six.
+            bias_kw = house_bias_kw * (1 - lead_h / 6)
+            load_basis += f'; sustained high load in {demand_weather} weather, conservative planning'
+        else:
+            bias_kw = house_bias_kw * math.exp(-lead_h / 2.0) if lead_h < 6 else 0.0
         if not holiday and abs(bias_kw) >= 0.05:
             change = max(.05 - centre, bias_kw)
             bias_kwh[stamp(at)] = change * hours
@@ -562,7 +590,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
             trial[stamp(at)] = [round((original_house if apply else adjusted_house) * hours, 5),
                                 round(original_solar if apply else adjusted_solar, 5)]
         solar = sum(by_system.values())
-        if risk == 'conservative' or cautious_weather:
+        if risk == 'conservative' or cautious_weather or cautious_load:
             planned_house = centre + 0.5 * (high - centre)
             scale = 1 - 0.5 * (1 - solar_low / solar) if solar > 0 else 1
         elif risk == 'optimistic':
@@ -588,7 +616,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
     planning_inputs = {p['ts']: dict(load_kwh=p['load_kwh'], planned_ev_kwh=p['planned_ev_kwh'],
                                      ev_charging=p['ev_charging']) for p in points}
     model = dict(version=VERSION, created_at=stamp(now), risk=risk, planning_inputs_version=1,
-                 planning_inputs=planning_inputs,
+                 planning_inputs=planning_inputs, demand_weather=demand_weather,
                  corrections_applied=apply, recent_solar_factor=solar_factor, house_bias_kw=round(house_bias_kw, 3), bias_kwh=bias_kwh,
                  weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
                  weather_age_hours=None if weather_age is None else round(weather_age, 2),
