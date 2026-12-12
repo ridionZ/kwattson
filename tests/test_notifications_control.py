@@ -320,3 +320,30 @@ def test_remembered_sign_in_survives_idle_limit(db, security):
         security.authenticate(ordinary)
     session = security.authenticate(remembered)
     assert datetime.fromisoformat(session['expires']) - datetime.fromisoformat(session['created_at']) == timedelta(days=30)
+
+
+def test_automatic_export_stops_at_cutoff_and_keeps_later_windows(db, security, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from kwattson.ingest import store_system
+    from kwattson.plugins.base import CommandResult, SystemReading
+    from test_plan_adoption import rows, NOW
+
+    settings = make_test_site()
+    system = settings.systems[0]
+    device = SimpleNamespace(apply_schedule=AsyncMock(return_value=CommandResult(True, True)))
+    controller = Controller(db, SimpleNamespace(), Notifications(db, security),
+                            Runtime(data_dir=tmp_path, app_url='http://localhost:8080', dev_http=True, worker=False))
+    plan = rows(settings)
+    plan[0]['systems'][system.id]['command'] = dict(mode='force_discharge', power_kw=2.71, target_soc=64)
+    monkeypatch.setattr('kwattson.plans.intervals', lambda *_: plan)
+    for minute, soc in [(0, 67), (19, 64), (20, 64)]:
+        now = NOW + timedelta(minutes=minute)
+        store_system(db, system.id, system.plugin, SystemReading(ts=now, time_verified=True, soc=soc))
+        asyncio.run(controller.send_schedule(settings, system, device, {'id': 1}, now))
+    assert device.apply_schedule.await_count == 2
+    assert device.apply_schedule.await_args_list[0].args[0][0].mode == 'force_discharge'
+    replacement = device.apply_schedule.await_args.args[0]
+    assert replacement[0].mode == 'self_use'
+    assert replacement[0].end == NOW + timedelta(minutes=30)
+    assert any(c.mode == 'force_charge' for c in replacement)

@@ -70,11 +70,12 @@ def check_current(db, settings, now):
                     settings.forecast.plan_change_kwh, system.battery.capacity_kwh * .08):
                 return False
     # A run of load misses should rebuild the near-term plan, not wait for the hourly solve.
-    bias = forecast.recent_house_bias_kw(db, settings, now)
-    solved = db.one("SELECT json_extract(f.model, '$.house_bias_kw') AS bias "
+    bias, demand_weather = forecast.recent_house_signal(db, settings, now)
+    solved = db.one("SELECT json_extract(f.model, '$.house_bias_kw') AS bias, "
+                    "json_extract(f.model, '$.demand_weather') AS demand_weather "
                     "FROM decisions d JOIN forecasts f ON f.id=d.forecast_id WHERE d.id=?",
                     (active['candidate_id'],))
-    if abs(bias - ((solved or {}).get('bias') or 0)) >= .75:
+    if demand_weather != (solved or {}).get('demand_weather') or abs(bias - ((solved or {}).get('bias') or 0)) >= .75:
         return False
     # Do not overwrite a concurrent invalidation or a newly adopted decision.
     with db.connect() as c:

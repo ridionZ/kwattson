@@ -12,6 +12,7 @@ stop/failure; recurring schedules can repeat if the controller is offline.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -374,13 +375,32 @@ class Controller:
         return bool(result and result.detail.get('read_back_unavailable') and last
                     and timedelta(0) <= now - datetime.fromisoformat(last) < READ_BACK_GRACE)
 
+    @staticmethod
+    def export_finished(live, target):
+        # At the whole-percent export stop a forced mode can leave the house
+        # importing until the timer expires. Resume self-use on the next poll.
+        return (target is not None and live is not None and live['soc'] is not None
+                and live['soc'] <= math.ceil(target))
+
     async def send_schedule(self, settings, system, device, decision, now):
         stored = self.db.meta('control_schedules', {})
         record = stored.get(system.id)
         same = (record and record.get('program_version') == SCHEDULE_FORMAT and record['decision_id'] == decision['id']
                 and now < datetime.fromisoformat(record['expires']))
+        live = self.db.latest_system(system.id)
         if same:
             commands = schedules.decode_commands(record['commands'])
+            expiry = datetime.fromisoformat(record['expires'])
+        else:
+            commands, expiry = schedules.build(settings, system, plans.intervals(self.db, decision['id']), now,
+                                               live['soc'] if live else None)
+        current = schedules.current(commands, now)
+        if current and current.mode == 'force_discharge' and self.export_finished(live, current.target_soc):
+            commands = [BatteryCommand('self_use', now.replace(second=0, microsecond=0), current.end,
+                                       reason='Export cutoff reached. Resume household self-use.'),
+                        *(c for c in commands if c.start >= current.end)]
+            same = False
+        if same:
             if commands and now < commands[-1].end and now - datetime.fromisoformat(record['checked_at']) >= timedelta(minutes=5):
                 detail = {'error': 'No read-back result'}
                 try:
@@ -401,9 +421,6 @@ class Controller:
                 stored[system.id] = record
                 self.db.set_meta('control_schedules', stored)
         else:
-            live = self.db.latest_system(system.id)
-            commands, expiry = schedules.build(settings, system, plans.intervals(self.db, decision['id']), now,
-                                               live['soc'] if live else None)
             if not commands:
                 return {'status': 'day ending; no schedule needed'}
             payload = dict(system=system.id, commands=schedules.encode_commands(commands), end=stamp(expiry))
@@ -446,6 +463,8 @@ class Controller:
         active = self.db.meta('control_active', {})
         current = active.get(system.id)
         mode = command['mode']
+        if mode == 'force_discharge' and self.export_finished(self.db.latest_system(system.id), command.get('target_soc')):
+            mode = 'self_use'
         if mode == 'self_use':
             if current:
                 return await self.release(settings, system, 'Plan returned to self-use')

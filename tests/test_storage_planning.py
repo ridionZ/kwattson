@@ -163,9 +163,11 @@ def test_review_checks_falling_bias_against_latest_solve(db, settings, monkeypat
     candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
     candidate['summary'] = decode(candidate['summary'])
     plans.consider(db, settings, None, candidate, NOW)
-    monkeypatch.setattr(forecast, 'recent_house_bias_kw', lambda *_: 1.6)
+    monkeypatch.setattr(forecast, 'recent_house_signal', lambda *_: (1.6, None))
     assert plans.check_current(db, settings, NOW + timedelta(minutes=15))
-    monkeypatch.setattr(forecast, 'recent_house_bias_kw', lambda *_: 0)
+    monkeypatch.setattr(forecast, 'recent_house_signal', lambda *_: (1.6, 'hot'))
+    assert not plans.check_current(db, settings, NOW + timedelta(minutes=20))
+    monkeypatch.setattr(forecast, 'recent_house_signal', lambda *_: (0, None))
     assert not plans.check_current(db, settings, NOW + timedelta(minutes=30))
 
 
