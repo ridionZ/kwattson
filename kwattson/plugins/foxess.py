@@ -1,7 +1,7 @@
 """FoxESS Cloud Open API (hybrid inverters such as H1/H3/KH series).
 
-Reads real-time data every poll. Daily control uses the v3 scheduler and only
-replaces the day's schedule when an adopted plan materially changes it. The
+Reads real-time data every poll. Daily control uses the v3 scheduler with
+short, supervised time windows for automatic battery exports. The
 v2 short-command path remains available for older firmware.
 
 Control caveats (also shown in the UI):
@@ -46,7 +46,7 @@ MODES = {'self_use': 'SelfUse', 'hold': 'SelfUse', 'export_priority': 'Feedin',
 class FoxConfig(PluginConfig):
     serial: str = Field('', max_length=40, pattern=r'^[A-Za-z0-9]*$', description='Leave blank to auto-detect a single inverter')
     region: str = Field('global', pattern='^global$')
-    daily_schedule: bool = Field(True, description='Confirm one schedule for each day; replace it only when the adopted plan changes significantly')
+    daily_schedule: bool = Field(True, description='Confirm a daily schedule with short, supervised battery export windows')
 
 
 def measurement_time(value, zone: str) -> datetime:
@@ -92,8 +92,9 @@ class FoxESSCloud(SystemPlugin):
     Config = FoxConfig
     secrets = (SecretField('api_key', 'API key', 'Generated in FoxESS Cloud under User Profile → API Management'),)
     can_control = True
+    software_export_stop = True
     supported_modes = tuple(MODES)
-    control_notes = ('Confirms one schedule for the rest of each day and changes it when the adopted plan changes materially. '
+    control_notes = ('Automatic exports use short time windows. kWattson stops them at the planned battery level. '
                      'Verified self-use defaults cover gaps, with reserve and ceiling following the configured battery settings. '
                      'Groups repeat daily if the controller is offline; stop and safety guards disable the scheduler while online. '
                      'Scheduler power is capped at the reported AC limit; battery charge power is a separate DC limit.')
@@ -239,7 +240,7 @@ class FoxESSCloud(SystemPlugin):
             end = end - timedelta(minutes=1)
         # Automatic operation uses the hard floor. Writing the SoC the plan expects
         # (a hold target or an end-of-export level) makes later self-use stop there
-        # and the house imports. Force-discharge fdSoc is the temporary export cutoff.
+        # and the house imports. Automatic export targets stay in kWattson.
         floor = math.ceil(self.system.battery.inverter_floor_pct())
         extra = {'minSocOnGrid': floor, 'fdSoc': floor, 'fdPwr': 0, 'maxSoc': math.floor(self.system.battery.max_soc_pct)}
         if command.mode == 'hold' and command.target_soc is None and command.min_soc is not None:
@@ -249,7 +250,8 @@ class FoxESSCloud(SystemPlugin):
             extra['maxSoc'] = min(math.floor(self.system.battery.max_soc_pct), math.ceil(command.target_soc or 100))
             extra['fdPwr'] = round(min(command.power_kw, self.system.battery.charge_kw) * 1000)
         elif command.mode == 'force_discharge':
-            extra['fdSoc'] = max(floor, math.ceil(command.target_soc if command.target_soc is not None else floor))
+            if command.owner_requested and command.target_soc is not None:
+                extra['fdSoc'] = max(floor, math.ceil(command.target_soc))
             extra['fdPwr'] = round(min(command.power_kw, self.system.battery.discharge_kw) * 1000)
         if power_limit_w is not None:
             extra['fdPwr'] = min(extra['fdPwr'], power_limit_w)
@@ -392,8 +394,7 @@ class FoxESSCloud(SystemPlugin):
         day = commands[0].start.astimezone(zone).date()
         previous = None
         groups = []
-        # A force-discharge cutoff above the hard floor must be followed by an
-        # explicit self-use group, or the inverter can keep that cutoff as its minimum.
+        # Explicit owner overrides may need a reset to the normal hard floor.
         needs_reset = False
         floor = math.ceil(self.system.battery.inverter_floor_pct())
         for command in commands:
@@ -411,7 +412,7 @@ class FoxESSCloud(SystemPlugin):
             matches_default = default and _same_group(group, {**default, **{k: group[k] for k in ('startHour', 'startMinute', 'endHour', 'endMinute')}})
             if not matches_default or needs_reset:
                 # Ordinary self-use is provided by the verified inverter default,
-                # except the group that puts the hard floor back after an export cutoff.
+                # except when resetting a temporary owner override.
                 if groups and _adjacent_group(groups[-1], group):
                     groups[-1].update(endHour=group['endHour'], endMinute=group['endMinute'])
                 else:

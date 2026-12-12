@@ -28,7 +28,7 @@ COMMAND_MINUTES = 20
 RELEASE_RETRY = timedelta(seconds=30)
 CONTROL_RETRY = timedelta(minutes=1)
 READ_BACK_GRACE = timedelta(minutes=10)
-SCHEDULE_FORMAT = 4
+SCHEDULE_FORMAT = 5
 
 
 def commissioning_hash(settings: Settings) -> str:
@@ -326,6 +326,8 @@ class Controller:
             if command.end <= command.start:
                 return {'status': 'day ending; no schedule needed'}
             commands = battery_manual.overlay(base, command)
+            if getattr(device, 'software_export_stop', False) is True:
+                commands = schedules.supervised_program(commands, system, live, now)
             payload['commands'] = schedules.encode_commands(commands)
         else:
             command = replace(command, start=max(command.start, now.replace(second=0, microsecond=0)),
@@ -388,8 +390,10 @@ class Controller:
         same = (record and record.get('program_version') == SCHEDULE_FORMAT and record['decision_id'] == decision['id']
                 and now < datetime.fromisoformat(record['expires']))
         live = self.db.latest_system(system.id)
+        previous = None
         if same:
-            commands = schedules.decode_commands(record['commands'])
+            previous = schedules.decode_commands(record['commands'])
+            commands = schedules.decode_commands(record.get('plan_commands', record['commands']))
             expiry = datetime.fromisoformat(record['expires'])
         else:
             commands, expiry = schedules.build(settings, system, plans.intervals(self.db, decision['id']), now,
@@ -400,6 +404,10 @@ class Controller:
                                        reason='Export cutoff reached. Resume household self-use.'),
                         *(c for c in commands if c.start >= current.end)]
             same = False
+        plan_commands = commands
+        if getattr(device, 'software_export_stop', False) is True:
+            commands = schedules.supervised_program(plan_commands, system, live, now, previous if same else None)
+            same = same and commands == previous
         if same:
             if commands and now < commands[-1].end and now - datetime.fromisoformat(record['checked_at']) >= timedelta(minutes=5):
                 detail = {'error': 'No read-back result'}
@@ -445,6 +453,8 @@ class Controller:
                 return {'status': 'unverified'}
             record = dict(decision_id=decision['id'], command_id=command_id, commands=payload['commands'],
                           expires=stamp(expiry), checked_at=stamp(now), verified_at=stamp(now), program_version=SCHEDULE_FORMAT)
+            if plan_commands != commands:
+                record['plan_commands'] = schedules.encode_commands(plan_commands)
             stored[system.id] = record
             self.db.set_meta('control_schedules', stored)
             self.release_confirmed(system.id)
@@ -463,8 +473,14 @@ class Controller:
         active = self.db.meta('control_active', {})
         current = active.get(system.id)
         mode = command['mode']
-        if mode == 'force_discharge' and self.export_finished(self.db.latest_system(system.id), command.get('target_soc')):
-            mode = 'self_use'
+        if mode == 'force_discharge':
+            live = self.db.latest_system(system.id)
+            if self.export_finished(live, command.get('target_soc')):
+                mode = 'self_use'
+            elif getattr(self.devices.system(settings, system.id), 'software_export_stop', False) is True:
+                step_end = min(step_end, schedules.export_deadline(system, live, now, command.get('target_soc'), command['power_kw']))
+                if step_end <= now:
+                    mode = 'self_use'
         if mode == 'self_use':
             if current:
                 return await self.release(settings, system, 'Plan returned to self-use')
@@ -477,7 +493,9 @@ class Controller:
         if first_minute < step_start:
             first_minute += timedelta(minutes=1)
         start = max(now.replace(second=0, microsecond=0), first_minute)
-        same = (current and current['mode'] == mode and abs(current.get('power_kw', 0) - command['power_kw']) < 0.5
+        same = (current and current['mode'] == mode
+                and (mode != 'force_discharge' or current.get('program_version') == SCHEDULE_FORMAT)
+                and abs(current.get('power_kw', 0) - command['power_kw']) < 0.5
                 and current.get('target_soc') == command.get('target_soc'))
         if same:
             current_end = datetime.fromisoformat(current['end'])
@@ -522,7 +540,7 @@ class Controller:
         if not result.verified:
             await self.pause(settings, system, f'{system.name}: device did not confirm the {mode} command.', now)
             return {'status': 'unverified'}
-        active[system.id] = dict(mode=mode, power_kw=command['power_kw'], target_soc=command.get('target_soc'),
+        active[system.id] = dict(mode=mode, program_version=SCHEDULE_FORMAT, power_kw=command['power_kw'], target_soc=command.get('target_soc'),
                                  start=stamp(cmd.start), end=stamp(cmd.end), command_id=command_id, mismatches=0)
         self.db.set_meta('control_active', active)
         self.release_confirmed(system.id)

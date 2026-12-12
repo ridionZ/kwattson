@@ -34,9 +34,11 @@ Missing weather uses a conservative fallback forecast.
 
 ## FoxESS specifics
 - Control defaults to one Cloud Open API v3 schedule for the rest of the local day. It is
-  confirmed once, checked with reads every five minutes, and replaced when a materially
-  different plan is adopted. Tariff buffers, charge cutoffs, and overnight reserves remain
-  in the schedule. Daily read-back allows up to 45 seconds for cloud delays; release allows
+  checked every five minutes. Automatic battery exports run in short windows with
+  time limits renewed from fresh readings. kWattson monitors the export stop and
+  restores self-use when the measured battery reaches it. FoxESS uses the hard
+  floor for both automatic discharge fields. Some extra discharge is possible
+  between readings. A manual export keeps its requested stop on the inverter. Daily read-back allows up to 45 seconds for cloud delays; release allows
   up to 20 seconds. An unchanged enabled schedule is reused without writes. Disable
   **Daily schedule** in the connection settings for the older ≤20-minute command path.
 - **Residual risk:** FoxESS time groups repeat **daily**. If kWattson crashes or loses internet

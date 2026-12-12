@@ -94,7 +94,9 @@ The current plan can be older than its last successful background review.
 failed/released/...), `result` (JSON, credential-free), `verified_at`, `idempotency_key`.
 `daily_schedule` actions contain the vendor-neutral command list and expiry. Results contain
 the confirmed vendor time groups and scheduler limit. `meta.control_schedules` retains the
-day's confirmed program and last read-only verification time; release removes it.
+day's confirmed program in `commands` and the last read-only verification time.
+When automatic export windows are shortened or deferred, `plan_commands` retains the
+full intended program for renewal and economic comparison. Release removes both.
 `checked_at` and `verified_at` track checks and positive confirmation; `program_version` triggers
 a one-time schedule-format upgrade. Read-back failures distinguish `read_back_unavailable` from
 a confirmed mismatch. `meta.control_incident` holds an incident ID, start/last-failure timestamps,

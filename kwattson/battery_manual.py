@@ -115,7 +115,7 @@ def cancel(db, system_id):
 def command(record):
     return BatteryCommand(record['mode'], datetime.fromisoformat(record['start']),
                           datetime.fromisoformat(record['end']), record['power_kw'],
-                          record['target_soc'], record['min_soc'], record['reason'])
+                          record['target_soc'], record['min_soc'], record['reason'], owner_requested=True)
 
 
 def overlay(commands, manual):

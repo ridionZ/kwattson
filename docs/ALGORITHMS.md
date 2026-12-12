@@ -183,7 +183,7 @@ partial, then half-hours). See the module docstring for the full constraint list
   or otherwise cheaper interval is reached. The inverter's minimum is a separate hard floor
   (default 10%), so a short forecast can still run the house instead of importing. Automatic self-use writes the hard floor to
   `minSocOnGrid`. Only an explicit owner hold can temporarily raise it to a measured level.
-  The scheduler restores the hard floor after a hold or an export cutoff. Legacy installations
+  The scheduler restores the hard floor after an owner hold or manual export. Legacy installations
   keep the old minimum as the hard floor. A legacy 10% minimum gains a 20% planning reserve.
   The changed system definition requires commissioning again before automatic control resumes.
   An extra margin uses half the gap between high and typical demand forecasts, capped at four
@@ -461,10 +461,20 @@ allocation before evaluating new windows, avoiding double-counting the same EV e
 - Daylight saving: tariffs are evaluated in the site's local time zone.
 
 
-### Early export cutoff
+### Automatic FoxESS export stops
 
-Automatic control returns the current forced-discharge block to self-use on the first
-verified poll at or below its whole-percent stop. Later scheduled blocks remain in place.
-The stop limits sales. The inverter minimum for household use stays at the hard floor.
-A short import can still occur between polls. A timed hold explicitly requested by the
-owner can temporarily protect the measured battery level.
+kWattson keeps the planned discharge target locally. FoxESS gets the commissioned hard
+floor in both `minSocOnGrid` and `fdSoc` for automatic discharge. On the first verified
+reading at or below the whole-percent stop, kWattson restores household self-use.
+This avoids the inverter stopping household supply early within an export window.
+Export can overshoot between readings. Load above available output or a depleted
+battery can still cause imports.
+
+The daily program arms only the current automatic discharge. Until the controller
+checks live charge, future discharge blocks use self-use. Each export ends at the
+earliest of its tariff-buffered end, 20 minutes after the reading, or five minutes
+after the estimated time to target at commanded power. A new reading can extend the
+timer when five minutes or less remain. This bounds each window if contact is lost.
+The inverter can repeat a saved group daily while offline. Short commands use the
+same time limit. A manual export retains its requested device stop and an owner
+hold can temporarily protect the measured battery level.

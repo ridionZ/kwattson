@@ -198,7 +198,7 @@ def economics(db, settings, previous, candidate, old_rows, new_rows, now):
         for system in systems:
             record = stored.get(system.id, {})
             if rows is old_rows and record.get('decision_id') == previous['id'] and record.get('commands'):
-                program[system.id] = schedules.decode_commands(record['commands'])
+                program[system.id] = schedules.decode_commands(record.get('plan_commands', record['commands']))
             else:
                 soc = initial[system.id] * 100 / system.battery.capacity_kwh
                 program[system.id], _ = schedules.build(settings, system, rows, now, soc, merge=bool(record))

@@ -112,6 +112,7 @@ class BatteryCommand:
     target_soc: float | None = None
     min_soc: float | None = None
     reason: str = ''
+    owner_requested: bool = False
 
 
 @dataclass
@@ -164,6 +165,7 @@ class SystemPlugin(ABC):
     secrets: ClassVar[tuple[SecretField, ...]] = ()
     can_control: ClassVar[bool] = False
     supports_battery_schedule: bool = False
+    software_export_stop: bool = False  # Controller supervises automatic discharge targets.
     supported_modes: ClassVar[tuple[str, ...]] = ()
     control_notes: ClassVar[str] = ''
 
