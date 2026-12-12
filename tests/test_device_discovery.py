@@ -166,7 +166,7 @@ def test_fox_discovery_only_prefills_reported_ratings(reserve_available):
     plugin._request = AsyncMock(side_effect=request)
     result = asyncio.run(plugin.test())
     assert result['reading']['soc'] == 80
-    assert result['hardware'] == ({'ac_kw': 5, 'reserve_pct': 18, 'daily_schedule_supported': False} if reserve_available else {'ac_kw': 5, 'daily_schedule_supported': False})
+    assert result['hardware'] == ({'ac_kw': 5, 'hard_floor_pct': 18, 'daily_schedule_supported': False} if reserve_available else {'ac_kw': 5, 'daily_schedule_supported': False})
     assert result['warnings']
 
 

@@ -65,14 +65,23 @@ class BatterySpec(Strict):
     charge_kw: float = Field(gt=0, le=100, description='DC charge limit (PV + grid)')
     discharge_kw: float = Field(gt=0, le=100)
     round_trip_efficiency: float = Field(0.90, ge=0.6, le=0.99)
-    reserve_pct: float = Field(15, ge=0, le=90, description='Never plan below this state of charge')
+    reserve_pct: float = Field(20, ge=0, le=90, description='Planning reserve. Exports and EV charging stay above this so the house has a margin overnight.')
+    hard_floor_pct: float | None = Field(None, ge=0, le=90, description='Inverter minimum state of charge. The house can still use the gap down to this floor when the forecast is short. Never a predicted SoC.')
     max_soc_pct: float = Field(100, ge=30, le=100)
     wear_cents_per_kwh: float = Field(3.0, ge=0, le=50, description='Economic allowance per kWh discharged')
+
+    def inverter_floor_pct(self) -> float:
+        """State of charge written to the inverter. Defaults to 10%, and never above the planning reserve."""
+        if self.hard_floor_pct is None:
+            return min(10.0, self.reserve_pct)
+        return self.hard_floor_pct
 
     @model_validator(mode='after')
     def order(self):
         if self.reserve_pct >= self.max_soc_pct:
             raise ValueError('Battery reserve must be below its maximum state of charge')
+        if self.hard_floor_pct is not None and self.hard_floor_pct > self.reserve_pct:
+            raise ValueError('Hard floor must be at or below the planning reserve')
         return self
 
 

@@ -48,7 +48,7 @@ from .dispatch import overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.14'
+VERSION = 'milp-dc-coupled-v1.15'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -175,7 +175,10 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float], *, p
         imp = exp = 0.0
         for s in systems:
             pv = p['solar_by_system'].get(s.id, 0.0)
-            to_load = min(pv, load, s.ac_kw * h)
+            action = actions.get(s.id, {})
+            # Force charge feeds the house from the grid, so PV stays available for the battery.
+            # Self-use would spend that PV on the house and the planned import would not happen.
+            to_load = 0.0 if action.get('mode') == 'force_charge' else min(pv, load, s.ac_kw * h)
             load -= to_load
             per[s.id] = dict(pv=pv, pv_ac=to_load, pv_bat=0.0, dis=0.0, curt=0.0)
         for s in systems:
@@ -545,11 +548,19 @@ def label_actions(settings: Settings, intervals: list[dict]):
             b = s.battery
             room = b.capacity_kwh * b.max_soc_pct / 100 - d['soc_kwh']
             grid_charge = d['grid_bat'] * grid_share
-            if grid_charge > 0.1 * h:
+            # House on the grid while PV charges the battery. Hold/self-use cannot do this:
+            # the inverter would serve the house from PV and leave the import unused.
+            solar_for_battery = (r['p'].get('charge_allowed', True) and r['imp'] > 0.1 * h and d['dis'] < 0.02 * h
+                                 and d['pv_bat'] > 0.1 * h and d['pv_ac'] + 0.05 * h < r['p']['load_kwh'])
+            # The planning reserve is a target, not a level to sell through. Near it,
+            # cover the house and keep the margin for a forecast that was too low.
+            near_reserve = d['soc_pct'] <= b.reserve_pct + 2
+            if grid_charge > 0.1 * h or solar_for_battery:
                 mode = 'force_charge'
-            elif d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None:
+            elif (not near_reserve and d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None):
                 mode = 'force_discharge'
-            elif r['exp'] > 0.1 * h and room > 0.5 and d['pv_bat'] < min(b.charge_kw * h, room) - 0.1 * h:
+            elif (not near_reserve and r['exp'] > 0.1 * h and room > 0.5
+                  and d['pv_bat'] < min(b.charge_kw * h, room) - 0.1 * h):
                 mode = 'export_priority'
             elif d['dis'] < 0.02 * h and r['imp'] > 0.1 * h and d['soc_pct'] > b.reserve_pct + 1:
                 mode = 'hold'
@@ -591,6 +602,10 @@ def explain(settings: Settings, intervals: list[dict], i: int, action: str) -> s
         tail = (f" Stored energy is worth about {_cents(max(target['price']['buy'], target['price']['sell']))} "
                 f"in the {target['price']['label'].lower()} period.") if target else ''
         free = ' (free allowance)' if r['price']['imports'][0]['group'] and r['price']['buy'] == 0 else ''
+        grid_kwh = sum(d.get('grid_bat', 0.0) for d in r['systems'].values())
+        if grid_kwh <= 0.1 * r['p']['hours']:
+            return (f"Run the house from the grid at {_cents(price['buy'])}{free} during {price['label'].lower()} "
+                    f"so solar stays in the battery.{tail}")
         return f"Charge from the grid at {_cents(price['buy'])}{free} during {price['label'].lower()}.{tail}"
     if action == 'force_discharge':
         refill = min((x['price']['buy'] for x in later), default=price['buy'])
@@ -599,7 +614,8 @@ def explain(settings: Settings, intervals: list[dict], i: int, action: str) -> s
         reserve = ' / '.join(f'{floor:.1f}%' for floor in floors)
         demand = 'household use and planned EV charging' if r.get('overnight_ev_kwh', 0) > EPS else 'household use'
         return (f"Export battery energy at {_cents(price['sell'])}. Keep at least {reserve} for the minimum "
-                f"reserve and forecast {demand} through 6 am. Cheapest refill ahead is {_cents(refill)}.")
+                f"reserve and forecast {demand} until buying power is cheaper than this export. "
+                f"Cheapest refill ahead is {_cents(refill)}.")
     if action == 'export_priority':
         return (f"Export solar at {_cents(price['sell'])} instead of storing it now; "
                 'the financial plan accounts for later charging, export limits and battery wear. '

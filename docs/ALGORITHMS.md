@@ -170,13 +170,19 @@ partial, then half-hours). See the module docstring for the full constraint list
   credit, but the model never assumes simultaneous buying and selling at the site meter.
   Today's used allowance includes the current partially elapsed half-hour, with unknown elapsed
   coverage conservatively valued at the connection limit.
-- Battery exports retain the normal reserve plus expected net house demand from the end of the
-  export step to 06:00 local time, converted to stored energy using discharge efficiency.
+- Battery exports retain the planning reserve plus expected net house demand until grid
+  energy is cheaper to buy back than the export price, after round-trip loss. That window is
+  not a fixed 6 am: a 15c sale is kept while the next import is 27c, and released once a free
+  or otherwise cheaper interval is reached. The inverter's minimum is a separate hard floor
+  (default 10%), so a short forecast can still run the house instead of importing. The hard
+  floor is the only state of charge written as `minSocOnGrid`. A planned end-of-interval SoC
+  is never written there.
   An extra margin uses half the gap between high and typical demand forecasts, capped at four
   battery percentage points by default. Stable hours add less. The export floor applies only
-  to selling battery energy. Self-use can spend the retained energy down to the normal reserve.
-  Without a contiguous forecast through 06:00, the plan allows house discharge and solar export
-  as usual and holds off on battery export.
+  to selling battery energy. Self-use in the plan can spend retained energy down to the planning
+  reserve. The inverter hard floor sits below that, so an under-forecast load can still be
+  covered from the battery instead of the grid. If the forecast has no later cheaper import,
+  the export floor keeps the net demand that is still in view.
 - Objective: import cost − export credit + `wear_cents_per_kwh` × discharge − terminal value ×
   stored energy at the end. Terminal value = `terminal_value_factor` × 20th-percentile import price
   over the final 24 h × discharge efficiency (low enough not to cause grid charging for it, high
@@ -203,6 +209,15 @@ limit. Power is allocated across batteries within the forecast net import budget
 and short-command dispatch independently reject grid charging without a positive import budget;
 owner-selected temporary overrides remain explicit permissions to use grid power.
 
+Planner v1.15 dispatches a solved interval that imports for the house while PV charges the
+battery as force-charge, even when no extra grid energy goes into the battery. Self-use and
+hold both serve the house from PV first, so that plan was executed as ordinary self-use: the
+free (or otherwise intentional) import never happened and the battery received only the solar
+surplus. Force-charge power stays the extra grid-to-battery flow, which may be zero; the mode
+itself is what moves the house onto the grid. A merged hold keeps the discharge floor from the
+start of the block. Later, higher end-of-interval targets are stored energy arriving from PV,
+not a higher floor for the whole window.
+
 Planner v1.12 removes the former import-price-sign restrictions on export dispatch, and accounts for
 wear per battery rather than using the mean wear price across differently sized systems. This is
 tariff-independent; no CovaU-specific charging time or feed-in price is embedded in the policy.
@@ -211,7 +226,7 @@ DATA_DICTIONARY.md); forecasts made before this addition cannot be reproduced ex
 load columns alone.
 
 **Actions** (per system, per interval) derived from the solution:
-`force_charge` (grid charging), `force_discharge` (battery exporting), `export_priority`
+`force_charge` (grid charging, or running the house from the grid so solar stays in the battery), `force_discharge` (battery exporting), `export_priority`
 (exporting PV while the battery has room — keeping headroom for PV above the AC limit, FoxESS
 "Feed-in First"), `hold` (importing while the battery has energy), else `self_use`.
 Each interval stores a plain-English reason.
@@ -307,7 +322,14 @@ These are estimates of device behaviour. The offline backtest also scores a simp
 that charges during free windows and spreads energy above a 60% floor over premium export
 windows. The 60% floor applies only to this benchmark.
 
-Forecast corrections run in shadow mode by default. During cold start, observed household
+Near-term house load adds an exponentially faded bias from recent actual-minus-forecast
+errors (weight halves about every hour, applied over the next six hours). A run of
+under-forecasts therefore lifts the next plan instead of waiting for the historical profile
+to catch up. Daytime hours use their own cooling coefficient so nights with the
+air-conditioner off do not hide a hot afternoon. The 15-minute plan review rebuilds when
+that bias has moved by about 0.75 kW since the forecast in use.
+
+Forecast corrections for cold-start blending and the solar scale factor run in shadow mode by default. During cold start, observed household
 load in the same hour is pooled with two half-hours of prior weight from the generic shape.
 For the next three hours, same-day measured solar divided by the original pre-slot forecast
 scales weather-based PV estimates (factor 0.67–1.5, capped by inverter PV capacity). This

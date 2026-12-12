@@ -6,11 +6,16 @@ scored later against what actually happened (see evaluate()).
 
 Load model  (version LOAD_VERSION)
     house(slot) = profile[daytype, half-hour] + b_cool*(CDD - CDD_ref) + b_heat*(HDD - HDD_ref)
+                   + recent bias, faded over the next few hours
     - profile: recency-weighted, winsorised mean of observed house load (EV
       removed) for the same weekday, falling back to weekday/weekend, then any day.
     - CDD/HDD: degrees above cooling base / below heating base at that hour.
-      Coefficients are least-squares fits on residuals, clipped to [0, 1.5]
-      kW/°C, and only used with enough hot/cold examples.
+      Daytime (08:00–22:00) uses its own cooling coefficient so nights when the
+      air-conditioner is off do not dilute a hot afternoon. Coefficients are
+      least-squares fits on residuals, clipped to [0, 1.5] kW/°C.
+    - The next few hours also add an exponentially faded bias from recent
+      actual-minus-forecast errors, so a run of under-forecasts lifts the
+      plan before the historical profile catches up.
     - p10/p90: empirical residual quantiles of matching slots.
     - Holidays replace the profile with a base load (or scale it).
 
@@ -39,7 +44,7 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals, solar_limited
 
-LOAD_VERSION = 'profile-temperature-v6'
+LOAD_VERSION = 'profile-temperature-v7'
 SOLAR_VERSION = 'hourly-ratio-v5'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v5'
 WEATHER_PREFERRED_HOURS = 6
@@ -107,29 +112,48 @@ def fit_load(db: Database, settings: Settings, now: datetime) -> dict:
 
     # Temperature response on residuals from the same-daytype profile.
     residual, cool, heat = [], [], []
+    day_residual, day_cool = [], []
     for s in samples:
         if s['cdd'] is None:
             continue
-        residual.append(s['kw'] - profiles['daytype'][(s['weekday'] >= 5, s['slot'])])
+        gap = s['kw'] - profiles['daytype'][(s['weekday'] >= 5, s['slot'])]
+        residual.append(gap)
         cool.append(s['cdd'])
         heat.append(s['hdd'])
-    b_cool = b_heat = 0.0
+        if 8 <= s['slot'] // 2 < 22:
+            day_residual.append(gap)
+            day_cool.append(s['cdd'])
+
+    def _slope(y_values, columns_ok, minimum):
+        if len(y_values) < minimum or not columns_ok:
+            return None
+        columns = []
+        for values, enough in columns_ok:
+            if enough:
+                columns.append(np.array(values) - np.mean(values))
+        if not columns:
+            return None
+        y = np.array(y_values)
+        x = np.column_stack(columns)
+        coef, *_ = np.linalg.lstsq(x, y - y.mean(), rcond=None)
+        return [float(np.clip(c, 0, 1.5)) for c in coef]
+
+    b_cool = b_heat = b_cool_day = 0.0
     hot = sum(1 for c in cool if c > 2)
     cold = sum(1 for h in heat if h > 2)
-    if len(residual) >= 14 * 48:
-        y = np.array(residual)
-        columns = [np.array(cool) - np.mean(cool)] if hot >= 40 else []
-        columns += [np.array(heat) - np.mean(heat)] if cold >= 40 else []
-        if columns:
-            x = np.column_stack(columns)
-            coef, *_ = np.linalg.lstsq(x, y - y.mean(), rcond=None)
-            coef = [float(np.clip(c, 0, 1.5)) for c in coef]
-            if hot >= 40:
-                b_cool = coef.pop(0)
-            if cold >= 40:
-                b_heat = coef.pop(0)
+    fitted = _slope(residual, ((cool, hot >= 40), (heat, cold >= 40)), 14 * 48)
+    if fitted:
+        if hot >= 40:
+            b_cool = fitted.pop(0)
+        if cold >= 40:
+            b_heat = fitted.pop(0)
+    day_hot = sum(1 for c in day_cool if c > 2)
+    day_fit = _slope(day_residual, ((day_cool, day_hot >= 30),), 200)
+    if day_fit:
+        b_cool_day = day_fit[0]
     ref_cool = float(np.mean(cool)) if cool else 0.0
     ref_heat = float(np.mean(heat)) if heat else 0.0
+    ref_cool_day = float(np.mean(day_cool)) if day_cool else ref_cool
 
     # Residual spread per slot (for p10/p90 bands).
     spread = defaultdict(list)
@@ -140,7 +164,8 @@ def fit_load(db: Database, settings: Settings, now: datetime) -> dict:
     daily = [decode(r['data']).get('house_kwh') for r in db.rows("SELECT data FROM daily_history WHERE quality='observed'")]
     daily = [d for d in daily if d]
     params = dict(version=LOAD_VERSION, samples=len(samples), days=len(samples) / 48, b_cool=b_cool, b_heat=b_heat,
-                  ref_cdd=ref_cool, ref_hdd=ref_heat, hot_samples=hot, cold_samples=cold,
+                  b_cool_day=b_cool_day, ref_cdd=ref_cool, ref_cdd_day=ref_cool_day, ref_hdd=ref_heat,
+                  hot_samples=hot, cold_samples=cold, day_hot_samples=day_hot,
                   cold_start_daily_kwh=float(median(daily)) if daily else None,
                   profiles={name: {str(k): v for k, v in p.items()} for name, p in profiles.items()},
                   counts={name: {str(k): v for k, v in c.items()} for name, c in counts.items()},
@@ -167,8 +192,11 @@ def predict_house(params, settings: Settings, local: datetime, temperature) -> t
         low, high = centre * 0.6, centre * 1.6
         return centre, low, high, 'cold start: typical daily shape (no history yet)', 0
     cdd, hdd = _degree(temperature, settings)
-    if cdd is not None and (params['b_cool'] or params['b_heat']):
-        adjust = params['b_cool'] * (cdd - params['ref_cdd']) + params['b_heat'] * (hdd - params['ref_hdd'])
+    cool_coef, cool_ref = params.get('b_cool') or 0, params.get('ref_cdd') or 0
+    if cdd and 8 <= local.hour < 22 and params.get('b_cool_day'):
+        cool_coef, cool_ref = params['b_cool_day'], params.get('ref_cdd_day', cool_ref)
+    if cdd is not None and (cool_coef or params.get('b_heat')):
+        adjust = cool_coef * (cdd - cool_ref) + (params.get('b_heat') or 0) * (hdd - (params.get('ref_hdd') or 0))
         centre = max(0.05, centre + adjust)
         if abs(adjust) > 0.05:
             basis += f'; weather {adjust:+.2f} kW'
@@ -385,6 +413,41 @@ def recent_solar_ratio(db, settings, now):
     return max(.67, min(1.5, actual / predicted)) if samples >= 2 else 1.0
 
 
+def recent_house_bias_kw(db: Database, settings: Settings, now: datetime) -> float:
+    """kW to add to the house forecast from recent actual-minus-forecast errors.
+
+    Each half-hour is otherwise forecast from the historical profile alone, so a
+    run of misses (air-conditioning on a hotter afternoon than the profile)
+    never moved the next interval. Recent errors count more: weight halves
+    about every hour. At least two completed slots are required.
+    """
+    start = now - timedelta(hours=5)
+    forecasts = {r['ts']: r for r in db.rows(
+        'SELECT * FROM (SELECT p.ts, p.house_kwh, p.hours, '
+        'ROW_NUMBER() OVER (PARTITION BY p.ts ORDER BY f.created_at DESC, f.id DESC) AS recency '
+        'FROM forecast_points p JOIN forecasts f ON f.id=p.forecast_id '
+        'WHERE p.ts>=? AND p.ts<? AND p.hours=0.5 AND f.created_at<=p.ts) WHERE recency=1',
+        (stamp(start), stamp(now)))}
+    weighted = total = 0.0
+    used = 0
+    for row in select_intervals(db, stamp(start), stamp(now)):
+        if row['coverage_s'] < 1500:
+            continue
+        forecast = forecasts.get(row['ts'])
+        if not forecast or forecast['hours'] <= 0:
+            continue
+        actual_kw = max(0.0, row['load_kwh'] - row['ev_kwh']) / forecast['hours']
+        forecast_kw = forecast['house_kwh'] / forecast['hours']
+        age_h = max(0.0, (now - datetime.fromisoformat(row['ts'])).total_seconds() / 3600)
+        weight = 0.5 ** age_h
+        weighted += weight * (actual_kw - forecast_kw)
+        total += weight
+        used += 1
+    if used < 2 or total <= 0:
+        return 0.0
+    return float(np.clip(weighted / total, -4.0, 4.0))
+
+
 def build(db: Database, settings: Settings, now: datetime | None = None) -> tuple[int, list[dict], dict]:
     now = (now or utcnow()).replace(microsecond=0)
     zone = settings.zone
@@ -411,6 +474,7 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
     ev, planned_ev, ev_info = ev_plan(db, settings, now, slots, holidays, overrides)
 
     solar_factor = recent_solar_ratio(db, settings, now)
+    house_bias_kw = recent_house_bias_kw(db, settings, now)
     trial = {}
     apply = settings.forecast.apply_observed_corrections
     risk = settings.forecast.risk
@@ -425,6 +489,14 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
         temperature = w['temperature'] if w else None
         radiation = w['radiation'] if w else None
         centre, low, high, load_basis, samples = predict_house(load_params, settings, local, temperature)
+        lead_h = max(0.0, (at - now).total_seconds() / 3600)
+        # Full correction on the next interval, about half after two hours, gone after six.
+        bias_kw = house_bias_kw * math.exp(-lead_h / 2.0) if lead_h < 6 else 0.0
+        if abs(bias_kw) >= 0.05:
+            centre = max(0.05, centre + bias_kw)
+            low = max(0.0, low + bias_kw)
+            high = max(low, high + bias_kw)
+            load_basis += f'; recent error {bias_kw:+.2f} kW'
         holiday = next((h for h in holidays if h['start'] <= stamp(at) < h['end']), None)
         if holiday:
             if holiday['load_factor'] is not None:
@@ -502,7 +574,8 @@ def build(db: Database, settings: Settings, now: datetime | None = None) -> tupl
     planning_inputs = {p['ts']: dict(load_kwh=p['load_kwh'], planned_ev_kwh=p['planned_ev_kwh']) for p in points}
     model = dict(version=VERSION, created_at=stamp(now), risk=risk, planning_inputs_version=1,
                  planning_inputs=planning_inputs,
-                 corrections_applied=apply, recent_solar_factor=solar_factor, weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
+                 corrections_applied=apply, recent_solar_factor=solar_factor, house_bias_kw=round(house_bias_kw, 3),
+                 weather_fresh=weather_ok and weather_age <= WEATHER_PREFERRED_HOURS, weather_usable=weather_ok,
                  weather_age_hours=None if weather_age is None else round(weather_age, 2),
                  load=dict((k, v) for k, v in load_params.items() if k not in ('profiles', 'counts', 'bands')),
                  solar={k: dict(samples=v['samples'], fallback=v['fallback']) for k, v in solar_params['systems'].items()},

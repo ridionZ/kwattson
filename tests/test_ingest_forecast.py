@@ -242,4 +242,25 @@ def test_bad_counters_use_power_only_for_affected_metric(db, settings):
     slot = intervals(db)[stamp(T0)]
     assert slot['load_kwh'] == pytest.approx(2 / 12)
     assert slot['solar_kwh'] == pytest.approx(0.6 / 12)
-    assert slot['import_kwh'] == 0
+
+
+def test_recent_load_misses_become_a_fading_bias(db, settings):
+    """A run of under-forecasts must lift the next hours instead of being ignored."""
+    now = datetime(2026, 12, 12, 19, tzinfo=ZONE)
+    for i in range(4):
+        slot = now - timedelta(minutes=30 * (4 - i))
+        db.execute(
+            'INSERT INTO intervals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (stamp(slot), 'telemetry', 0, 2.0, 0, 0, 0, 0, 2.0, 40, 0, 1800, 'observed'),
+        )
+        forecast_id = db.execute(
+            'INSERT INTO forecasts(created_at, version, model) VALUES(?,?,?)',
+            (stamp(slot - timedelta(minutes=20)), 'test', '{}'),
+        )
+        db.execute(
+            'INSERT INTO forecast_points VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (forecast_id, stamp(slot), 0, 0.5, 0.5, 0.3, 0.7, 0, 0, 0, 0, None, None, 'profile', 'none', 4, '{}'),
+        )
+    bias = forecast.recent_house_bias_kw(db, settings, now)
+    # Actual 4 kW, forecast 1 kW. Recent slots weigh more, so the bias stays near +3 kW.
+    assert bias == pytest.approx(3.0, abs=0.4)

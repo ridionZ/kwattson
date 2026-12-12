@@ -66,6 +66,32 @@ def test_daily_schedule_merges_charge_window_and_preserves_tariff_end(settings):
     assert commands[-1].end.astimezone(ZONE).strftime('%H:%M') == '23:59'
 
 
+def test_house_import_force_charge_is_not_rewritten_as_self_use(settings):
+    row = {'hours': 0.5, 'import_kwh': 0.9, 'systems': {
+        'main': {'command': {'mode': 'force_charge', 'power_kw': 0, 'target_soc': 44}}}}
+    assert schedules.bounded_action(row, 'main')['mode'] == 'force_charge'
+    assert schedules.bounded_action(row, 'main')['power_kw'] == 0
+    paid = {'hours': 0.5, 'import_kwh': 0, 'systems': {
+        'main': {'command': {'mode': 'force_charge', 'power_kw': 0, 'target_soc': 44}}}}
+    assert schedules.bounded_action(paid, 'main')['mode'] == 'self_use'
+
+
+def test_merged_hold_keeps_the_starting_floor_not_the_later_target(settings):
+    source = rows(settings)
+    for row in source[:4]:
+        row['buy_rate'] = 0
+        row['import_kwh'] = 0.4
+        row['systems']['main']['command'] = dict(mode='hold', power_kw=0, target_soc=20)
+    source[1]['systems']['main']['command']['target_soc'] = 40
+    source[2]['systems']['main']['command']['target_soc'] = 60
+    source[3]['systems']['main']['command']['target_soc'] = 81
+    commands, _ = schedules.build(settings, settings.systems[0], source, NOW, live_soc=19)
+    hold = commands[0]
+    assert hold.mode == 'hold'
+    assert hold.min_soc == 20
+    assert hold.end - hold.start == timedelta(hours=2)
+
+
 def test_legacy_zero_import_plan_cannot_create_grid_charge_schedule(settings):
     source=rows(settings)
     for row in source:row['import_kwh']=0

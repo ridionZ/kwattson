@@ -129,14 +129,14 @@ def test_surplus_schedule_stops_on_paid_import_and_respects_cooldown(db, setting
     plugin = SimpleNamespace(start_charging=AsyncMock(), stop_charging=AsyncMock())
     devices = SimpleNamespace(vehicle=lambda *_: plugin)
     notify = SimpleNamespace(emit=Mock())
-    def meter(at, imp):
-        measured = SystemReading(ts=at, time_verified=True, soc=80, import_kw=imp, export_kw=0, load_kw=2,
+    def meter(at, imp, exp=0):
+        measured = SystemReading(ts=at, time_verified=True, soc=80, import_kw=imp, export_kw=exp, load_kw=2,
                                  pv_kw=0, charge_kw=0, discharge_kw=1)
         store_system(db, system.id, system.plugin, measured)
         store_site(db, combine(settings, {system.id: measured}))
     async def run():
         reading(db, NOW, 45, False)
-        meter(NOW, 0)
+        meter(NOW, 0, 7)  # exported solar, not spare battery, is what may start the car
         await ev_charging.monitor(db, settings, devices, notify, NOW)
         plugin.start_charging.assert_awaited_once()
         at = NOW + timedelta(minutes=1)
@@ -153,7 +153,7 @@ def test_surplus_schedule_stops_on_paid_import_and_respects_cooldown(db, setting
         await ev_charging.monitor(db, settings, devices, notify, at)
         plugin.stop_charging.assert_awaited_once()
         at += timedelta(minutes=1)
-        meter(at, 0)
+        meter(at, 0, 7)
         reading(db, at, 45, False)
         await ev_charging.monitor(db, settings, devices, notify, at)
         plugin.start_charging.assert_awaited_once()
@@ -360,7 +360,7 @@ def test_delayed_five_minute_cloud_samples_allow_surplus_recovery(db, settings):
         good_since=stamp(NOW - timedelta(minutes=13)), good_last=stamp(NOW - timedelta(minutes=13)), good_samples=1))
 
     def meter(at):
-        live = SystemReading(at, True, soc=75, import_kw=.013, export_kw=0, load_kw=.6,
+        live = SystemReading(at, True, soc=75, import_kw=.013, export_kw=7, load_kw=.6,
                              pv_kw=0, charge_kw=0, discharge_kw=.587)
         store_system(db, system.id, system.plugin, live)
         store_site(db, combine(settings, {system.id: live}))

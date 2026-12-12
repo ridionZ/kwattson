@@ -392,11 +392,13 @@ def grid_allowed_now(db, settings, now, allowed):
 
 
 def home_energy_available(db, settings, vehicle, now):
-    """Require current metering and spare discharge capacity before a surplus-only start."""
+    """Surplus-only charging may use solar already being exported, not the house battery."""
     site = db.latest_site()
     if (not site or not timedelta(0) <= now - datetime.fromisoformat(site['ts']) <= SURPLUS_READING_WINDOW
             or site['fault'] or site['import_kw'] is None or site['import_kw'] > .1):
         return False
+    # Only power already being exported counts as spare. Battery energy above
+    # the planning reserve is for the house overnight, not for the car.
     spare = site['export_kw'] or 0
     unsafe_discharge = 0
     for system in settings.active_systems():
@@ -406,17 +408,10 @@ def home_energy_available(db, settings, vehicle, now):
                 or not timedelta(0) <= now - datetime.fromisoformat(live['ts']) <= SURPLUS_READING_WINDOW):
             continue
         manual = db.meta('battery_manual', {}).get(system.id)
-        if manual and manual['end'] > stamp(now) and manual['mode'] in ('hold', 'force_charge'):
-            unsafe_discharge += live['discharge_kw'] or 0
-            continue
-        # Leave time to see reserve approaching and complete a cloud stop.
-        margin = max(.02 * battery.capacity_kwh,
-                     min(battery.discharge_kw, system.ac_kw) * (SURPLUS_READING_WINDOW.total_seconds() + 120) / 3600)
-        reserve = max(battery.reserve_pct, manual.get('target_soc') or 0) if manual and manual['end'] > stamp(now) and manual['mode'] == 'force_discharge' else battery.reserve_pct
-        available = (live['soc'] - reserve) / 100 * battery.capacity_kwh
-        if available > margin:
-            spare += max(0, min(battery.discharge_kw, system.ac_kw) - (live['discharge_kw'] or 0))
-        else:
+        reserve = battery.reserve_pct
+        if manual and manual['end'] > stamp(now) and manual['mode'] == 'force_discharge':
+            reserve = max(reserve, manual.get('target_soc') or 0)
+        if live['soc'] <= reserve + 2:
             unsafe_discharge += live['discharge_kw'] or 0
     # The current car load is already included in the meter, so it need not be
     # supplied twice when checking a session that is underway.

@@ -282,7 +282,7 @@ function EnableControlDialog({ onClose }: { onClose: () => void }) {
 interface Draft {
   id: string; name: string; plugin: string; plugin_config: Record<string, any>; enabled: boolean; coupling: 'dc' | 'ac';
   ac_kw: string; pv_kwp: string; pv_dc_max_kw: string; hasBattery: boolean;
-  capacity_kwh: string; charge_kw: string; discharge_kw: string; reserve_pct: string; site_meter: boolean; controllable: boolean;
+  capacity_kwh: string; charge_kw: string; discharge_kw: string; reserve_pct: string; hard_floor_pct: string; site_meter: boolean; controllable: boolean;
   battery_extra: Record<string, any>;
 }
 
@@ -292,7 +292,8 @@ function toDraft(s: any): Draft {
   return {
     id: s.id, name: s.name, plugin: s.plugin, plugin_config: { ...(s.plugin_config ?? {}) }, enabled: s.enabled, coupling: s.coupling,
     ac_kw: str(s.ac_kw), pv_kwp: str(s.pv_kwp), pv_dc_max_kw: str(s.pv_dc_max_kw), hasBattery: !!b,
-    capacity_kwh: str(b?.capacity_kwh ?? 10), charge_kw: str(b?.charge_kw ?? 5), discharge_kw: str(b?.discharge_kw ?? 5), reserve_pct: str(b?.reserve_pct ?? 15),
+    capacity_kwh: str(b?.capacity_kwh ?? 10), charge_kw: str(b?.charge_kw ?? 5), discharge_kw: str(b?.discharge_kw ?? 5),
+    reserve_pct: str(b?.reserve_pct ?? 20), hard_floor_pct: str(b?.hard_floor_pct ?? 10),
     site_meter: s.site_meter, controllable: s.controllable, battery_extra: b ? { ...b } : {},
   };
 }
@@ -301,7 +302,7 @@ function fromDraft(d: Draft, enabled: boolean) {
   return {
     id: d.id, name: d.name.trim(), plugin: d.plugin, plugin_config: d.plugin_config, enabled, coupling: d.coupling,
     ac_kw: num(d.ac_kw), pv_kwp: num(d.pv_kwp) ?? 0, pv_dc_max_kw: num(d.pv_dc_max_kw),
-    battery: d.hasBattery ? { ...d.battery_extra, capacity_kwh: num(d.capacity_kwh), charge_kw: num(d.charge_kw), discharge_kw: num(d.discharge_kw), reserve_pct: num(d.reserve_pct) ?? 15 } : null,
+    battery: d.hasBattery ? { ...d.battery_extra, capacity_kwh: num(d.capacity_kwh), charge_kw: num(d.charge_kw), discharge_kw: num(d.discharge_kw), reserve_pct: num(d.reserve_pct) ?? 20, hard_floor_pct: num(d.hard_floor_pct) ?? 10 } : null,
     controllable: d.controllable, site_meter: d.site_meter,
   };
 }
@@ -319,7 +320,7 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
   const [step, setStep] = useState(editId ? 1 : 0);
   const [draft, setDraft] = useState<Draft>(() => existing ? toDraft(existing) : {
     id: '', name: '', plugin: '', plugin_config: {}, enabled: true, coupling: 'dc', ac_kw: '', pv_kwp: '', pv_dc_max_kw: '', hasBattery: true,
-    capacity_kwh: '', charge_kw: '', discharge_kw: '', reserve_pct: '', site_meter: !(doc.settings.systems as any[]).some((s) => s.site_meter), controllable: false, battery_extra: {},
+    capacity_kwh: '', charge_kw: '', discharge_kw: '', reserve_pct: '', hard_floor_pct: '', site_meter: !(doc.settings.systems as any[]).some((s) => s.site_meter), controllable: false, battery_extra: {},
   });
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [tested, setTested] = useState<'ok' | 'skipped' | null>(editId ? 'skipped' : null);
@@ -387,10 +388,12 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
       if (draft.site_meter && draft.enabled && doc.settings.systems.some((s: any) => s.id !== editId && s.enabled && s.site_meter)) return 'Another system already measures the whole house. Turn this switch off.';
       if (draft.hasBattery && !(n(hardwareDraft.capacity_kwh) > 0.5 && n(draft.charge_kw) > 0 && n(draft.discharge_kw) > 0)) return 'Enter the battery size and its charge and discharge limits.';
       if (draft.hasBattery && hardwareDraft.reserve_pct === '') return 'Enter the battery reserve.';
-      if (draft.hasBattery && !(n(hardwareDraft.reserve_pct) >= 0 && n(hardwareDraft.reserve_pct) <= 90)) return 'Reserve must be between 0 and 90%.';
+      if (draft.hasBattery && !(n(hardwareDraft.reserve_pct) >= 0 && n(hardwareDraft.reserve_pct) <= 90)) return 'Planning reserve must be between 0 and 90%.';
+      if (draft.hasBattery && !(n(hardwareDraft.hard_floor_pct) >= 0 && n(hardwareDraft.hard_floor_pct) <= 90)) return 'Hard floor must be between 0 and 90%.';
+      if (draft.hasBattery && n(hardwareDraft.hard_floor_pct) > n(hardwareDraft.reserve_pct)) return 'Hard floor must be at or below the planning reserve.';
       if (draft.hasBattery && !(Number(draft.battery_extra.max_soc_pct ?? 100) >= 30 && Number(draft.battery_extra.max_soc_pct ?? 100) <= 100)) return 'Maximum battery level must be between 30 and 100%.';
-      if (draft.hasBattery && n(hardwareDraft.reserve_pct) >= Number(draft.battery_extra.max_soc_pct ?? 100)) return 'Reserve must be below the maximum battery level.';
-      if (draft.hasBattery && hardware.min_soc_pct != null && n(hardwareDraft.reserve_pct) < hardware.min_soc_pct) return `Reserve must be at least the inverter minimum of ${hardware.min_soc_pct}%.`;
+      if (draft.hasBattery && n(hardwareDraft.reserve_pct) >= Number(draft.battery_extra.max_soc_pct ?? 100)) return 'Planning reserve must be below the maximum battery level.';
+      if (draft.hasBattery && hardware.min_soc_pct != null && n(hardwareDraft.hard_floor_pct) < hardware.min_soc_pct) return `Hard floor must be at least the inverter minimum of ${hardware.min_soc_pct}%.`;
       if (draft.plugin === 'foxess' && draft.hasBattery && draft.controllable && hardware.daily_schedule_supported === false && draft.plugin_config.daily_schedule !== false) return 'Disable Daily schedule in Connection, or retest to confirm the inverter supports it.';
     }
     return null;
@@ -527,13 +530,14 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
         </Box>
         {draft.hasBattery && <>
           <Num label="Battery capacity" unit="kWh" value={hardwareDraft.capacity_kwh} onChange={(v) => set({ capacity_kwh: v })} required help="Battery design capacity, when reported by the inverter. Unknown values are left for you to confirm." />
-          <Num label="Reserve" unit="%" value={hardwareDraft.reserve_pct} onChange={(v) => set({ reserve_pct: v })} help="The plan never takes the battery below this. Keep some for blackouts." />
+          <Num label="Planning reserve" unit="%" value={hardwareDraft.reserve_pct} onChange={(v) => set({ reserve_pct: v })} help="Exports and EV charging stay above this, so a bad forecast still leaves a margin for the night. 20% is a sensible starting point." />
+          <Num label="Hard floor" unit="%" value={hardwareDraft.hard_floor_pct} onChange={(v) => set({ hard_floor_pct: v })} help="Written to the inverter as its minimum. The house can use the gap between this and the planning reserve when the forecast was too low. 10% matches a typical FoxESS floor." />
           <Num label="Maximum battery level" unit="%" value={String(draft.battery_extra.max_soc_pct ?? 100)} onChange={v => set({ battery_extra: { ...draft.battery_extra, max_soc_pct: Number(v) } })} help="Charging targets cannot exceed this level. It must stay above the reserve." />
           <Num label="Battery DC charge limit" unit="kW" value={draft.charge_kw} onChange={(v) => set({ charge_kw: v })} required help="Maximum combined battery charging from solar and grid. This can be higher than the AC scheduler limit." />
           <Num label="Discharge limit" unit="kW" value={draft.discharge_kw} onChange={(v) => set({ discharge_kw: v })} required />
         </>}
         {!!hardware.scheduler_limit_kw && <Alert severity="info" sx={{ gridColumn: '1 / -1' }}>FoxESS scheduler limit: {f.kw(hardware.scheduler_limit_kw)} AC. This is read from the inverter before commands are sent. Battery DC charge power must be confirmed separately.</Alert>}
-        {hardware.min_soc_pct != null && <Typography variant="body2" sx={{ gridColumn: '1 / -1' }}>Inverter minimum battery level: {f.pct(hardware.min_soc_pct)}. Choose a reserve at or above this.</Typography>}
+        {hardware.min_soc_pct != null && <Typography variant="body2" sx={{ gridColumn: '1 / -1' }}>Inverter absolute minimum: {f.pct(hardware.min_soc_pct)}. The hard floor should be at or above this. kWattson writes the hard floor, not the state of charge it expects.</Typography>}
         {draft.plugin === 'foxess' && draft.hasBattery && draft.plugin_config.daily_schedule !== false && <Alert severity="info" sx={{ gridColumn: '1 / -1' }}>
           Daily control confirms the remaining day's schedule and only replaces it for material plan changes. If kWattson goes offline, the schedule repeats each day until disabled in the FoxESS app.
         </Alert>}
@@ -558,7 +562,7 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
           ['Connection', tested === 'ok' ? 'Tested and working' : draft.plugin === 'push' && !editId ? 'Waiting for the first push' : 'Not tested'],
           ['Inverter', `${f.kw(Number(hardwareDraft.ac_kw))} AC · ${draft.coupling.toUpperCase()} coupled`],
           ['Panels', `${f.n(Number(draft.pv_kwp || 0))} kWp${draft.pv_dc_max_kw ? ` · max DC ${f.kw(Number(draft.pv_dc_max_kw))}` : ''}`],
-          ['Battery', draft.hasBattery ? `${f.kwh(Number(hardwareDraft.capacity_kwh))}, ${f.kw(Number(draft.charge_kw))} DC in / ${f.kw(Number(draft.discharge_kw))} out, reserve ${f.pct(Number(hardwareDraft.reserve_pct))}` : 'None'],
+          ['Battery', draft.hasBattery ? `${f.kwh(Number(hardwareDraft.capacity_kwh))}, ${f.kw(Number(draft.charge_kw))} DC in / ${f.kw(Number(draft.discharge_kw))} out, reserve ${f.pct(Number(hardwareDraft.reserve_pct))}, floor ${f.pct(Number(hardwareDraft.hard_floor_pct))}` : 'None'],
           ['Whole-house meter', draft.site_meter ? 'Yes' : 'No'],
         ]} />
         {hardwareWarnings.map((warning, index) => <Alert key={index} severity="warning" sx={{ mt: 1 }}>{warning}</Alert>)}

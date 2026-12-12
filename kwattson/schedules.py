@@ -6,16 +6,27 @@ from .plugins.base import BatteryCommand
 
 
 def bounded_action(row, system_id):
-    """Automatic grid-charge power cannot exceed the interval's net import budget."""
+    """Automatic grid-charge power cannot exceed the interval's net import budget.
+
+    A force-charge step whose only grid flow is the house (no extra battery
+    charging) must stay force-charge. Self-use would spend the solar on the
+    house and the planned import would never happen. Zero-import steps are
+    still rewritten, so a circulation artefact cannot authorise grid charging.
+    """
     systems = row.get('systems') or {}
     action = (systems.get(system_id) or {}).get('command') or {'mode': 'self_use', 'power_kw': 0}
     if action['mode'] != 'force_charge':
         return action
     budget = max(0, row.get('import_kwh') or 0) / row['hours']
+    requested = action.get('power_kw') or 0
     total = sum(max(0, (data.get('command') or {}).get('power_kw') or 0) for data in systems.values()
                 if (data.get('command') or {}).get('mode') == 'force_charge')
-    power = (action.get('power_kw') or 0) * min(1, budget / total) if total > 0 else 0
-    return {**action, 'power_kw': power} if power > .1 else {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
+    power = requested * min(1, budget / total) if total > 0 else 0
+    if power > .1:
+        return {**action, 'power_kw': power}
+    if budget > .1 and requested <= .1:
+        return {**action, 'power_kw': 0.0}
+    return {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
 
 
 def build(settings, system, rows, now, live_soc=None, *, merge=True):
@@ -47,9 +58,17 @@ def build(settings, system, rows, now, live_soc=None, *, merge=True):
             if command.mode == 'force_discharge':
                 floor = max(previous.min_soc or 0, command.min_soc or 0, system.battery.reserve_pct)
                 target = max(target or floor, floor)
+                minimum = max(previous.min_soc or 0, command.min_soc or 0) or None
+            elif command.mode == 'hold':
+                # End-of-interval targets rise while PV charges. That higher
+                # number is not a discharge floor for the whole block: using it
+                # told the inverter to hold 81% while the battery was still near empty.
+                minimum = previous.min_soc
+            else:
+                minimum = max(previous.min_soc or 0, command.min_soc or 0) or None
             commands[-1] = BatteryCommand(command.mode, previous.start, stop,
                                           max(previous.power_kw, command.power_kw), target,
-                                          max(previous.min_soc or 0, command.min_soc or 0) or None, previous.reason)
+                                          minimum, previous.reason)
         else:
             commands.append(command)
         last_price = price

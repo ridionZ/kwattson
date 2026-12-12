@@ -99,6 +99,40 @@ def test_failed_early_fill_solve_retains_verified_financial_solution(db,settings
     assert result['summary']['financial_objective_aud'] is not None
 
 
+def test_free_house_import_keeps_solar_in_the_battery(settings):
+    """The Saturday free window: PV fills the battery and the house is imported at 0c.
+
+    Labelling that hold/self-use makes the inverter serve the house from PV, so the
+    free allowance is never used and the battery finishes the window short.
+    """
+    p = dict(ts='2026-12-12T01:30:00+00:00', hours=0.5, load_kwh=0.9, lead_minutes=0, charge_allowed=True)
+    row = dict(p=p, price={'buy': 0, 'sell': .05, 'label': 'Free Usage',
+                           'imports': [{'rate': 0, 'group': ('2026-12-12', 'plan', 0)}],
+                           'exports': [{'rate': .05, 'group': None}]},
+               imp=0.9, exp=0,
+               systems={'main': dict(pv_ac=0.0, pv_bat=5.45, grid_bat=0.0, dis=0.0, curt=0.0,
+                                     soc_kwh=13.0, soc_pct=31.0)},
+               base={'soc': {'main': 13.0}, 'curtailed': 0})
+    optimizer.label_actions(settings, [row])
+    command = row['commands']['main']
+    assert command['mode'] == 'force_charge'
+    assert command['power_kw'] == 0
+    assert 'solar stays in the battery' in row['reason']
+    assert '0.0c' in row['reason']
+
+
+def test_force_charge_replay_imports_the_house_and_stores_solar(settings):
+    settings = setup(settings, capacity=42, charge=10.9, export=5)
+    source = points([(11, 1.8)])
+    split = optimizer.split_points(settings, source)
+    prices = optimizer.price_points(settings, split)
+    programs = [{'main': {'mode': 'force_charge', 'power_kw': 0, 'target_soc': 100}} for _ in split]
+    replay = optimizer.self_use(settings, split, prices, {'main': 6}, programs=programs)
+    # A tenth of a kWh of solar above the charge limit is exported and nets off the import.
+    assert sum(row['import_kwh'] for row in replay) == pytest.approx(1.7, abs=.05)
+    assert replay[-1]['soc']['main'] - 6 > 9  # solar went into the battery, not the house load
+
+
 def test_solar_charging_does_not_authorise_paid_grid_import(db,settings):
     settings=setup(settings,capacity=40,charge=10.9,export=5)
     # Plenty of PV, a partly empty battery and a binding export cap used to
