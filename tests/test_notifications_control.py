@@ -347,3 +347,73 @@ def test_automatic_export_stops_at_cutoff_and_keeps_later_windows(db, security, 
     assert replacement[0].mode == 'self_use'
     assert replacement[0].end == NOW + timedelta(minutes=30)
     assert any(c.mode == 'force_charge' for c in replacement)
+
+
+def test_supervised_export_needs_live_readings_and_keeps_future_charge(db, security, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from kwattson import schedules
+    from kwattson.ingest import store_system
+    from kwattson.plugins.base import CommandResult, SystemReading
+    from test_plan_adoption import rows, NOW
+
+    settings = make_test_site()
+    system = settings.systems[0]
+    device = SimpleNamespace(software_export_stop=True,
+                             apply_schedule=AsyncMock(return_value=CommandResult(True, True)),
+                             verify_schedule=AsyncMock(return_value=CommandResult(True, True)))
+    controller = Controller(db, SimpleNamespace(), Notifications(db, security),
+                            Runtime(data_dir=tmp_path, app_url='http://localhost:8080', dev_http=True, worker=False))
+    plan = rows(settings)
+    for row in plan[1:5]:
+        row['systems'][system.id]['command'] = dict(mode='force_discharge', power_kw=2.71, target_soc=64)
+    monkeypatch.setattr('kwattson.plans.intervals', lambda *_: plan)
+
+    def run(minute, soc=None):
+        now = NOW + timedelta(minutes=minute)
+        if soc is not None:
+            store_system(db, system.id, system.plugin, SystemReading(ts=now, time_verified=True, soc=soc))
+        asyncio.run(controller.send_schedule(settings, system, device, {'id': 1}, now))
+        program = device.apply_schedule.await_args.args[0]
+        assert any(c.mode == 'force_charge' for c in program)
+        return [c for c in program if c.mode == 'force_discharge']
+
+    assert not run(0, 85)  # No unattended future discharge.
+    first, = run(30, 83)
+    assert first.target_soc == 64
+    assert first.end == NOW + timedelta(minutes=50)
+    assert run(35) == [first]
+    assert device.apply_schedule.await_count == 2
+    renewed, = run(46, 80)
+    assert renewed.end == NOW + timedelta(minutes=66)
+    assert not run(57)  # No renewal from a stale measurement.
+    near, = run(60, 65)
+    assert NOW + timedelta(minutes=60) < near.end < NOW + timedelta(minutes=80)
+    assert not run(65, 64)
+    assert not run(70, 65)  # A small rebound must not rearm the same block.
+    assert db.meta('control_active')[system.id]['mode'] == 'self_use'
+    assert schedules.current(schedules.decode_commands(db.meta('control_schedules')[system.id]['commands']),
+                             NOW + timedelta(minutes=70)).mode == 'self_use'
+
+
+def test_supervised_short_export_releases_on_measured_stop(db, security, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from kwattson.ingest import store_system
+    from kwattson.plugins.base import CommandResult, SystemReading
+    from test_plan_adoption import NOW
+
+    settings = make_test_site()
+    system = settings.systems[0]
+    device = SimpleNamespace(software_export_stop=True, apply=AsyncMock(return_value=CommandResult(True, True)),
+                             release=AsyncMock(return_value=CommandResult(True, True)))
+    controller = Controller(db, SimpleNamespace(system=lambda *_: device), Notifications(db, security),
+                            Runtime(data_dir=tmp_path, app_url='http://localhost:8080', dev_http=True, worker=False))
+    cmd = dict(mode='force_discharge', power_kw=2.71, target_soc=64)
+    for minutes, soc in [(0, 65), (5, 64)]:
+        now = NOW + timedelta(minutes=minutes)
+        store_system(db, system.id, system.plugin, SystemReading(ts=now, time_verified=True, soc=soc))
+        asyncio.run(controller.send(settings, system, cmd, 1, now, 'test', NOW, NOW + timedelta(minutes=25)))
+    assert device.apply.await_count == 1
+    assert device.apply.await_args.args[0].end < NOW + timedelta(minutes=20)
+    device.release.assert_awaited_once()

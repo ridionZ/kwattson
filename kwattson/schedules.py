@@ -1,4 +1,6 @@
 """Vendor-neutral daily battery schedules built from the adopted plan."""
+import math
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from .config import stamp
@@ -95,3 +97,51 @@ def decode_commands(commands):
 
 def current(commands, now):
     return next((c for c in commands if c.start <= now < c.end), None)
+
+
+def export_deadline(system, live, now, target, power_kw):
+    """Limit unattended exports by time, without raising the inverter discharge floor."""
+    if not live or not live.get('time_verified') or live.get('fault') or live['soc'] is None or target is None or power_kw <= 0:
+        return now
+    measured = datetime.fromisoformat(live['ts'])
+    if not timedelta(0) <= now - measured <= timedelta(minutes=10):
+        return now
+    battery = system.battery
+    remaining = (live['soc'] - max(target, battery.reserve_pct)) * battery.capacity_kwh / 100
+    if remaining <= 0:
+        return now
+    # Allow one five-minute sample beyond expected crossing. Anchor to the
+    # actual reading so repeated polls of old data cannot prolong the export.
+    minutes = min(20, 5 + 60 * remaining * math.sqrt(battery.round_trip_efficiency) / power_kw)
+    return (measured + timedelta(minutes=minutes)).replace(second=0, microsecond=0)
+
+
+def supervised_program(commands, system, live, now, previous=None):
+    """Arm only the current automatic export, preserving all other daily modes."""
+    planned = current(commands, now)
+    running = current(previous or [], now)
+    exporting = planned and planned.mode == 'force_discharge' and not planned.owner_requested
+    if previous and not exporting and (not running or running.mode != 'force_discharge'):
+        return previous
+    result = []
+    for cmd in commands:
+        if cmd.end <= now:
+            continue
+        if cmd.mode != 'force_discharge' or cmd.owner_requested:
+            result.append(cmd)
+            continue
+        start = max(cmd.start, now.replace(second=0, microsecond=0))
+        if cmd is planned:
+            stop = min(cmd.end, export_deadline(system, live, now, cmd.target_soc, cmd.power_kw))
+            if running and running.mode == 'force_discharge' and stop > now:
+                # Avoid rewriting the scheduler at every poll.
+                if running.end <= stop and (running.end == stop or running.end > now + timedelta(minutes=5)):
+                    return previous
+            if stop > now:
+                result.append(replace(cmd, start=start, end=stop))
+                start = stop
+            elif previous and running and running.mode == 'self_use':
+                return previous
+        if start < cmd.end:
+            result.append(BatteryCommand('self_use', start, cmd.end, reason='Awaiting a supervised battery export.'))
+    return result

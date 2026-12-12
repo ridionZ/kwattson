@@ -224,3 +224,12 @@ stopping still needs the online worker. Clearing restores the original SOC targe
 - [ ] Errors are short and credential-free.
 - [ ] Tests with recorded fixtures (no real serials, keys or addresses).
 - [ ] Control verified by read-back; `release()` implemented; limitations documented.
+
+
+### Controller-managed export targets
+
+Plugins with `software_export_stop = True` rely on kWattson for automatic discharge
+targets. They use the configured hard floor for automatic discharge on the device.
+kWattson supplies a bounded time window based on the latest reading and checks the
+target locally. A command with `owner_requested = True` is a manual override and
+must retain its requested discharge limit. Other plugins keep their existing behavior.

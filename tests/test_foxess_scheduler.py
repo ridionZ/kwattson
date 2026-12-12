@@ -1,6 +1,6 @@
 """Exercise FoxESS verification against synthetic scheduler replies."""
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -328,7 +328,8 @@ def test_default_self_use_must_confirm_owner_limits_before_omitting_filler(monke
                 BatteryCommand('force_discharge', start + timedelta(hours=18), start + timedelta(hours=21), 4, 40),
                 BatteryCommand('self_use', start + timedelta(hours=21), start + timedelta(hours=24))]
     groups, _ = fox._schedule_groups(commands, {'maxGroupCount': 4}, default)
-    assert [g['workMode'] for g in groups] == ['ForceCharge', 'ForceDischarge', 'SelfUse']
+    assert [g['workMode'] for g in groups] == ['ForceCharge', 'ForceDischarge']
+    assert groups[-1]['extraParam']['fdPwr'] == 4000
     assert groups[-1]['extraParam']['minSocOnGrid'] == 10
     assert groups[-1]['extraParam']['fdSoc'] == 10
     # A hold target is the planner's expected SoC. It must not be written as the inverter minimum.
@@ -446,3 +447,15 @@ def test_force_charge_ignores_only_inactive_firmware_normalisation(field,value,e
               extraParam={'minSocOnGrid':15,'maxSoc':43,'fdPwr':4390,'fdSoc':15})
     got=deepcopy(sent);got['extraParam'][field]=value
     assert foxess._same_group(sent,got) is expected
+
+
+def test_automatic_export_keeps_planned_stop_off_inverter():
+    from dataclasses import replace
+    battery = BatterySpec(capacity_kwh=41.93, charge_kw=10.9, discharge_kw=9.9, reserve_pct=20, hard_floor_pct=10)
+    fox = FoxESSCloud(SimpleNamespace(timezone='Australia/Brisbane'), FoxConfig(serial='example'),
+                      SimpleNamespace(battery=battery, ac_kw=9.9))
+    start = datetime(2026, 12, 10, 10, 30, tzinfo=timezone.utc)
+    cmd = BatteryCommand('force_discharge', start, start + timedelta(minutes=25), 2.71, 64, 30.9)
+    for group in [fox._group(cmd), fox._schedule_groups([cmd], {'maxGroupCount': 4})[0][0]]:
+        assert group['extraParam'] == {'minSocOnGrid': 10, 'fdSoc': 10, 'fdPwr': 2710, 'maxSoc': 100}
+    assert fox._group(replace(cmd, owner_requested=True))['extraParam']['fdSoc'] == 64
