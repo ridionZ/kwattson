@@ -10,6 +10,7 @@ serials) or plugin connection settings.
 from __future__ import annotations
 
 from datetime import timedelta
+from math import isfinite
 
 from . import __version__
 from .config import stamp, utcnow
@@ -22,7 +23,7 @@ TABLES = {
     'holidays': 'Away periods (house mostly empty)',
     'annotations': 'Owner notes (guests, new appliance, outage...)',
     'intervals': 'Half-hour energy (kWh) per source; coverage_s < 1800 means partial data',
-    'site_readings': 'Combined instantaneous readings (kW, % SoC) at each poll',
+    'site_readings': 'Combined instantaneous readings (kW, % SoC) and available cumulative energy counters (kWh)',
     'system_readings': 'Per-inverter/battery readings',
     'vehicle_readings': 'EV state of charge and charging flags',
     'weather_hours': 'Hourly Open-Meteo values; ts is the END of the averaging hour',
@@ -50,6 +51,7 @@ def manifest(db: Database, days: int) -> dict:
                 caveats=['Savings in decisions are modelled against a simulated self-use baseline, not measured.',
                          'daily_outcomes are telemetry estimates, not retailer bills.',
                          'EV energy may be estimated from vehicle charging state (site_readings.ev_estimated).',
+                         'balance_residual_kwh includes losses, meter differences and sampling error. It is not stored energy.',
                          'Exclusions mark periods that must not be used for training.'])
 
 
@@ -74,7 +76,8 @@ def lines(db: Database, days: int):
         ('annotations', 'SELECT * FROM annotations WHERE start>=? ORDER BY start', ()),
         ('intervals', 'SELECT * FROM intervals WHERE ts>=? ORDER BY ts, source', ()),
         ('site_readings', 'SELECT ts, soc, stored_kwh, capacity_kwh, solar_kw, load_kw, import_kw, export_kw, charge_kw, discharge_kw, '
-                          'ev_kw, ev_estimated, output_limited, fault, time_verified FROM site_readings WHERE ts>=? ORDER BY ts', ()),
+                          "ev_kw, ev_estimated, output_limited, fault, time_verified, json_extract(systems, '$._energy') AS counters "
+                          'FROM site_readings WHERE ts>=? ORDER BY ts', ()),
         ('system_readings', 'SELECT ts, system_id, plugin, soc, pv_kw, charge_kw, discharge_kw, ac_output_kw, import_kw, export_kw, '
                             'load_kw, battery_temp, running_state, fault, time_verified FROM system_readings WHERE ts>=? ORDER BY ts', ()),
         ('vehicle_readings', 'SELECT ts, vehicle_id, plugin, soc, charging, plugged_in, at_home, charge_kw, range_km, time_verified '
@@ -99,6 +102,19 @@ def lines(db: Database, days: int):
                 record = dict(row)
                 for column in json_columns:
                     record[column] = decode(record[column])
+                if table == 'site_readings':
+                    # Keep only numeric totals, never raw plugin data or meter IDs.
+                    counters = decode(record.pop('counters')) or {}
+                    totals = {}
+                    for key in ('solar_kwh', 'load_kwh', 'import_kwh', 'export_kwh'):
+                        values = counters.get(key, {}).get('sources', {}).values()
+                        if values and all(type(v) in (float, int) and isfinite(v) and v >= 0 for v in values):
+                            totals[key] = sum(values)
+                    record['energy_counters_kwh'] = totals
+                elif table == 'intervals':
+                    record['balance_residual_kwh'] = (
+                        record['solar_kwh'] + record['import_kwh'] + record['discharge_kwh']
+                        - record['load_kwh'] - record['export_kwh'] - record['charge_kwh'])
                 yield encode({'type': table, **record}) + '\n'
     with db.connect() as c:
         for row in c.execute('SELECT * FROM model_params'):

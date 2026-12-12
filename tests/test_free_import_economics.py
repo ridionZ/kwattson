@@ -158,7 +158,8 @@ def test_dc_free_window_charges_at_the_battery_limit_and_imports_the_house(db, s
     result = run(db, settings, points([(11, 4), (11, 4), (11, 4)] + [(0, 8)] * 6), 2)
     free = result['intervals'][0]
     assert free['commands']['main']['mode'] == 'force_charge'
-    assert free['commands']['main']['power_kw'] == pytest.approx(10.9)
+    # The grid top-up must leave 4 kW for the home even if PV disappears.
+    assert free['commands']['main']['power_kw'] == pytest.approx(6)
     assert free['systems']['main']['pv_bat'] == pytest.approx(10.9, abs=0.15)
     assert free['systems']['main']['pv_ac'] <= 9.9 + 1e-6
     assert free['import_kwh'] == pytest.approx(4, abs=0.4)
@@ -184,8 +185,7 @@ def test_force_charge_power_is_grid_input_not_grid_plus_solar(db,settings):
     charge=result['intervals'][0]
     assert charge['commands']['main']['mode']=='force_charge'
     assert charge['systems']['main']['pv_bat'] > 0
-    # Free hour: the command is the battery charge limit, not PV plus grid.
-    assert charge['commands']['main']['power_kw'] == pytest.approx(settings.systems[0].battery.charge_kw)
+    assert charge['commands']['main']['power_kw'] == pytest.approx(2)
     assert charge['import_kwh'] <= settings.site.grid_import_kw * charge['hours'] + .01
 
 
@@ -201,3 +201,15 @@ def test_paid_import_is_still_allowed_when_it_is_financially_required(db,setting
     assert first['import_kwh']>3.9
     # Paid power stays the planned grid flow. It is not bumped to the charge limit.
     assert first['commands']['main']['power_kw'] == pytest.approx(first['grid_charge_kwh']/first['hours'], abs=.02)
+
+
+def test_free_window_keeps_charging_when_later_sun_would_be_too_late(db, settings):
+    settings = setup(settings, capacity=42, charge=10.9)
+    # Afternoon PV would eventually fill the battery in the sunny forecast.
+    # A cloudy afternoon would make an earlier 5c sale impossible to recover.
+    source = points([(10, 2)] * 3 + [(10, 1)] * 3 + [(0, 6)] * 6)
+    result = run(db, settings, source, 5)
+    for row in result['intervals'][:3]:
+        assert row['action'] == 'force_charge'
+        assert row['charge_kwh'] == pytest.approx(10.9, abs=.001)
+        assert row['commands']['main']['power_kw'] <= 8

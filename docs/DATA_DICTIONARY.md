@@ -13,7 +13,9 @@ site-meter system), `battery_temp`, `running_state` (vendor text), `fault` (0/1/
 **site_readings** — combined site view per poll. `soc` (capacity-weighted), `stored_kwh`, `capacity_kwh`,
 `solar_kw`, `load_kw`, `import_kw`, `export_kw`, `charge_kw`, `discharge_kw`, `ev_kw`, `ev_estimated`
 (EV power inferred from car state), `output_limited` (a DC inverter at its AC limit with PV: PV may be
-curtailed), `fault`, `time_verified`, `systems` (JSON per-system readings).
+curtailed), `fault`, `time_verified`, `systems` (JSON per-system readings). The JSONL export replaces `systems` with
+`energy_counters_kwh`, the available cumulative totals for solar, load, imports and exports.
+Missing keys indicate unavailable counters.
 
 **vehicle_readings** — `vehicle_id`, `soc`, `charging`, `plugged_in`, `at_home`, `charge_kw`, `range_km`, `time_verified`.
 
@@ -22,7 +24,9 @@ as `meter`. `solar_kwh`, `load_kwh` (includes EV), `ev_kwh`, `import_kwh`, `expo
 `discharge_kwh`, `soc_end`, `limited_s` (seconds output-limited), `coverage_s` (seconds actually
 measured; <1800 = partial), `quality` (`observed` ≥ 1500 s, else `partial`). A `_with_counters`
 quality suffix indicates that at least one metric used a device energy counter. Use
-`ingest.select_intervals` to pick one row per slot.
+`ingest.select_intervals` to pick one row per slot. JSONL exports also provide `balance_residual_kwh`,
+calculated as solar + imports + discharge − load − exports − charge. This diagnostic includes
+conversion losses, meter differences and sampling error. It has no effect on billing or control.
 
 **daily_history** — imported daily totals (e.g. FoxESS monthly reports): JSON `data` with solar/import/
 export/house/charge/discharge kWh. No intraday detail.

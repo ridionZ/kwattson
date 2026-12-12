@@ -237,12 +237,15 @@ class FoxESSCloud(SystemPlugin):
             raise PluginError('A FoxESS time group cannot cross midnight')
         if end.hour == 0 and end.minute == 0:
             end = end - timedelta(minutes=1)
-        # minSocOnGrid is the hard floor only. Writing the SoC the plan expects
+        # Automatic operation uses the hard floor. Writing the SoC the plan expects
         # (a hold target or an end-of-export level) makes later self-use stop there
         # and the house imports. Force-discharge fdSoc is the temporary export cutoff.
         floor = math.ceil(self.system.battery.inverter_floor_pct())
         extra = {'minSocOnGrid': floor, 'fdSoc': floor, 'fdPwr': 0, 'maxSoc': math.floor(self.system.battery.max_soc_pct)}
-        if command.mode == 'force_charge':
+        if command.mode == 'hold' and command.target_soc is None and command.min_soc is not None:
+            # A timed owner hold uses the measured level and ends with a reset.
+            extra['minSocOnGrid'] = max(floor, min(extra['maxSoc'], math.ceil(command.min_soc)))
+        elif command.mode == 'force_charge':
             extra['maxSoc'] = min(math.floor(self.system.battery.max_soc_pct), math.ceil(command.target_soc or 100))
             extra['fdPwr'] = round(min(command.power_kw, self.system.battery.charge_kw) * 1000)
         elif command.mode == 'force_discharge':
@@ -406,9 +409,7 @@ class FoxESSCloud(SystemPlugin):
             group.pop('enable')  # v3 schedules have no per-group enable field.
             _validate_group(group, metadata.get('properties') or {})
             matches_default = default and _same_group(group, {**default, **{k: group[k] for k in ('startHour', 'startMinute', 'endHour', 'endMinute')}})
-            if matches_default and not needs_reset:
-                needs_reset = False
-            else:
+            if not matches_default or needs_reset:
                 # Ordinary self-use is provided by the verified inverter default,
                 # except the group that puts the hard floor back after an export cutoff.
                 if groups and _adjacent_group(groups[-1], group):

@@ -49,7 +49,7 @@ def _points(db: Database, settings: Settings, day, until_hour: int | None = None
                            house_p10=0, house_p90=0, ev_kwh=r['ev_kwh'], solar_kwh=solar, solar_p10=solar, solar_p90=solar,
                            solar_by_system=_split_solar(settings, solar), temperature=None))
     # Coverage affects the day-level inclusion threshold. Keep clock intervals
-    # contiguous so the replay can carry the battery reserve through 06:00.
+    # contiguous when using the following day to estimate future demand.
     if until_hour is not None and any(r['coverage_s'] < 1800 for r in rows):
         return [], None, 0
     first_soc = next((r['soc_end'] for r in rows if r['soc_end'] is not None), None)
@@ -97,7 +97,11 @@ def run(db: Database, settings: Settings, days: int, tariff_ids: list[str] | Non
         if not points:
             continue
         tomorrow = day + timedelta(days=1)
-        morning, _, _ = _points(db, settings, tomorrow, until_hour=6)
+        # The next refill may be well after dawn. Include the following day
+        # so the export floor can see the intervening load.
+        following, _, _ = _points(db, settings, tomorrow, until_hour=24)
+        if not following:
+            following, _, _ = _points(db, settings, tomorrow, until_hour=12)
         cutoff = stamp(day_bounds(settings, day)[1])
         used_days.append(day.isoformat())
         reconstructed += rebuilt
@@ -107,7 +111,7 @@ def run(db: Database, settings: Settings, days: int, tariff_ids: list[str] | Non
                                                 'forecast': settings.forecast.model_copy(update={'terminal_value_factor': 0.8})})
             initial = {s.id: s.battery.capacity_kwh * (first_soc or 50) / 100 for s in trial.active_systems() if s.battery}
             start = datetime.fromisoformat(points[0]['ts'])
-            result = optimizer.plan(db, trial, 0, points + morning, {'confidence': 'backtest'}, now=start, initial=initial, overrides=[], store=False)
+            result = optimizer.plan(db, trial, 0, points + following, {'confidence': 'backtest'}, now=start, initial=initial, overrides=[], store=False)
             daily = [p for p in result['intervals'] if p['ts'] < cutoff]
             ending = daily[-1]
             value = result['summary']['terminal_value_per_kwh']

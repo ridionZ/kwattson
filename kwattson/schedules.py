@@ -49,12 +49,17 @@ def build(settings, system, rows, now, live_soc=None, *, merge=True):
         action = bounded_action(row, system.id)
         target = action.get('target_soc')
         minimum = target if action['mode'] == 'hold' else data.get('export_floor_pct') if action['mode'] == 'force_discharge' else None
-        if action['mode'] == 'hold' and minimum is not None and start <= now < stop and live_soc is not None:
-            minimum = max(minimum, live_soc)
+        if action['mode'] == 'hold' and live_soc is not None and (target is None or start <= now < stop):
+            minimum = max(minimum or 0, live_soc)
         command = BatteryCommand(action['mode'], start, stop, action.get('power_kw', 0), target,
                                  minimum, row.get('reason', '')[:200])
         price = (row['buy_rate'], row['sell_rate'])
-        if merge and commands and commands[-1].mode == command.mode and commands[-1].end == start and price == last_price:
+        compatible = commands and commands[-1].mode == command.mode and commands[-1].end == start and price == last_price
+        if compatible and command.mode == 'force_charge':
+            # A larger paid command must never spill into a cheaper or lower-power step.
+            compatible = (commands[-1].power_kw == command.power_kw or
+                          price[0] == 0 and command.target_soc == commands[-1].target_soc == system.battery.max_soc_pct)
+        if merge and compatible:
             previous = commands[-1]
             # Use the final cutoff for a continuous charge/discharge window. The
             # planner's overnight reserve remains a hard floor for the whole block.
@@ -70,8 +75,9 @@ def build(settings, system, rows, now, live_soc=None, *, merge=True):
                 minimum = previous.min_soc
             else:
                 minimum = max(previous.min_soc or 0, command.min_soc or 0) or None
+            power = min if command.mode == 'force_charge' else max
             commands[-1] = BatteryCommand(command.mode, previous.start, stop,
-                                          max(previous.power_kw, command.power_kw), target,
+                                          power(previous.power_kw, command.power_kw), target,
                                           minimum, previous.reason)
         else:
             commands.append(command)

@@ -169,6 +169,19 @@ class Database:
             elif version < SCHEMA_VERSION:
                 migrate(c, version)
             c.execute('INSERT OR IGNORE INTO settings VALUES(1, ?, ?)', (encode(Settings().model_dump()), stamp()))
+            # Older installations had one setting for both planning and hardware.
+            # Keep the commissioned minimum, even if it was higher than 10%.
+            saved = decode(c.execute('SELECT data FROM settings WHERE id=1').fetchone()['data'])
+            upgraded = False
+            for system in saved.get('systems', []):
+                battery = system.get('battery')
+                if battery and 'hard_floor_pct' not in battery:
+                    old_floor = battery.get('reserve_pct', 15)
+                    battery['hard_floor_pct'] = old_floor
+                    battery['reserve_pct'] = 20 if old_floor == 10 else old_floor
+                    upgraded = True
+            if upgraded:
+                self.save_settings_in(c, Settings.model_validate(saved), 'upgrade:battery-reserve')
         os.chmod(self.path, 0o600)
 
     @contextmanager

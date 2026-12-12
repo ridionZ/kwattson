@@ -206,3 +206,30 @@ def test_six_am_checkpoint_survives_background_runs(db, settings):
     assert [run['id'] for run in result['runs']] == [first]
     every_run = forecast_comparison(req, today=True, all_runs=True)
     assert len(every_run['runs']) == 2
+
+
+def test_merge_never_raises_charge_above_a_steps_headroom(settings):
+    source = rows(settings, power=6)
+    for row in source:
+        action = row['systems']['main']['command']
+        if action['mode'] == 'force_charge':
+            action['target_soc'] = 100
+            if row['ts'] == stamp(NOW.replace(hour=12)):
+                action['power_kw'] = 3
+    commands, _ = schedules.build(settings, settings.systems[0], source, NOW)
+    assert [c.power_kw for c in commands if c.mode == 'force_charge'] == [3]
+
+
+def test_upgrade_separates_existing_ten_percent_floor_once(db, settings):
+    from kwattson.db import Database
+    old = settings.model_dump()
+    battery = old['systems'][0]['battery']
+    battery.pop('hard_floor_pct')
+    battery['reserve_pct'] = 10
+    db.execute('UPDATE settings SET data=?', (encode(old),))
+    upgraded = Database(db.path).settings()
+    battery = upgraded.systems[0].battery
+    assert (battery.reserve_pct, battery.hard_floor_pct) == (20, 10)
+    battery.reserve_pct = 10
+    db.save_settings(upgraded)
+    assert Database(db.path).settings().systems[0].battery.reserve_pct == 10

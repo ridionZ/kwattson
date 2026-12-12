@@ -332,8 +332,12 @@ def test_default_self_use_must_confirm_owner_limits_before_omitting_filler(monke
     assert groups[-1]['extraParam']['minSocOnGrid'] == 10
     assert groups[-1]['extraParam']['fdSoc'] == 10
     # A hold target is the planner's expected SoC. It must not be written as the inverter minimum.
-    groups, _ = fox._schedule_groups([BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=80)], {'maxGroupCount': 2}, default)
+    groups, _ = fox._schedule_groups([BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=80, target_soc=80)], {'maxGroupCount': 2}, default)
     assert all(g['extraParam']['minSocOnGrid'] == 10 for g in groups)
+    manual = BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=45)
+    reset = BatteryCommand('self_use', manual.end, manual.end + timedelta(hours=1))
+    groups, _ = fox._schedule_groups([manual, reset], {'maxGroupCount': 2}, default)
+    assert [g['extraParam']['minSocOnGrid'] for g in groups] == [45, 10]
 
 
 def test_unconfirmed_default_limit_keeps_explicit_coverage(monkeypatch):

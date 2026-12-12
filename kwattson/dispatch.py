@@ -67,6 +67,35 @@ class OvernightNeed(NamedTuple):
     planned_ev_kwh: float
 
 
+def usable_solar(point, ac_limits):
+    """Do not fund discretionary discharge with an optimistic PV uplift."""
+    ac = sum(min(kwh, ac_limits[sid] * point['hours'])
+             for sid, kwh in point['solar_by_system'].items() if sid in ac_limits)
+    return min(ac, point['solar_kwh'])
+
+
+def house_reserves(points, prices, settings):
+    """House energy required from the start of each slot until free power returns."""
+    limits = {s.id: s.ac_kw for s in settings.active_systems()}
+    result = [None] * len(points)
+    expected = uncertainty = 0.0
+    has_free = any(p.import_rate <= 0 for t in settings.tariffs if t.status == 'active' for p in t.periods)
+    covered = not has_free
+    for i in reversed(range(len(points))):
+        point = points[i]
+        if prices[i]['buy'] <= 0:
+            expected = uncertainty = 0.0
+            covered = True
+        else:
+            pv = usable_solar(point, limits)
+            demand = max(0, point['house_kwh'] - pv)
+            expected += demand
+            uncertainty += .5 * max(0, point['house_p90'] - pv - demand)
+        if covered:
+            result[i] = (expected, uncertainty)
+    return result
+
+
 def overnight_need(points, prices, settings: Settings) -> list[OvernightNeed | None]:
     """Reserve future demand up to the first economical refill for each sale price."""
     systems = settings.active_systems()
@@ -81,9 +110,8 @@ def overnight_need(points, prices, settings: Settings) -> list[OvernightNeed | N
         point, price = points[i], prices[i]
         if i + 1 < len(points):
             result[i] = future[price['sell']]
-        solar = sum(min(kwh, limits[sid] * point['hours'])
-                    for sid, kwh in point['solar_by_system'].items() if sid in limits)
-        ev = point.get('planned_ev_kwh', 0)
+        solar = usable_solar(point, limits)
+        ev = max(point.get('planned_ev_kwh', 0), point['ev_kwh'])
         demand = max(0., point['house_kwh'] + ev - solar)
         margin = .5 * max(0., point['house_p90'] + ev - solar - demand)
         for sell, need in future.items():

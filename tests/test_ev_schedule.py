@@ -131,7 +131,7 @@ def test_surplus_schedule_stops_on_paid_import_and_respects_cooldown(db, setting
     notify = SimpleNamespace(emit=Mock())
     def meter(at, imp, exp=0):
         measured = SystemReading(ts=at, time_verified=True, soc=80, import_kw=imp, export_kw=exp, load_kw=2,
-                                 pv_kw=0, charge_kw=0, discharge_kw=1)
+                                 pv_kw=2 + exp - imp, charge_kw=0, discharge_kw=0)
         store_system(db, system.id, system.plugin, measured)
         store_site(db, combine(settings, {system.id: measured}))
     async def run():
@@ -361,7 +361,7 @@ def test_delayed_five_minute_cloud_samples_allow_surplus_recovery(db, settings):
 
     def meter(at):
         live = SystemReading(at, True, soc=75, import_kw=.013, export_kw=7, load_kw=.6,
-                             pv_kw=0, charge_kw=0, discharge_kw=.587)
+                             pv_kw=7.587, charge_kw=0, discharge_kw=0)
         store_system(db, system.id, system.plugin, live)
         store_site(db, combine(settings, {system.id: live}))
 
@@ -386,3 +386,44 @@ def test_frozen_home_telemetry_still_stops_a_running_surplus_window(db, settings
     allowed, _, reason = ev_schedule.surplus_permission(db, settings, CAR, data, window, {'charging': 1}, NOW)
     assert not allowed and data['surplus_guard']['paused']
     assert 'ten minutes' in reason
+
+
+def test_running_car_cannot_fund_itself_from_protected_battery(db, settings):
+    from conftest import sunny_points
+    from kwattson import plans
+    settings = solarmax(settings)
+    settings.vehicles = [CAR]
+    system = settings.systems[0]
+    system.controllable = True
+    system.battery.reserve_pct = 20
+    points = sunny_points(NOW, 24, peak_kw=0)
+    for point in points:
+        point.update(house_kwh=.5, house_p90=.5, load_kwh=.5)
+    result = optimizer.plan(db, settings, 0, points, {}, now=NOW, initial={'main': 32}, overrides=[])
+    candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
+    candidate['summary'] = result['summary']
+    plans.consider(db, settings, None, candidate, NOW)
+    # 20:00 to 11:00 includes five hours of demand after the cheap night rate.
+    expected = 20 + 15 / .9 ** .5 / 40 * 100
+    assert ev_schedule.current_house_floors(db, settings, NOW)['main'] == pytest.approx(expected)
+    reading(db, NOW, 45, True)
+    for soc, allowed in [(80, True), (59, False), (31, False)]:
+        meter = SystemReading(NOW, True, soc=soc, pv_kw=0, charge_kw=0, discharge_kw=7.4,
+                              load_kw=7.4, import_kw=0, export_kw=0)
+        store_system(db, system.id, system.plugin, meter)
+        store_site(db, combine(settings, {system.id: meter}))
+        assert ev_schedule.home_energy_available(db, settings, CAR, NOW) is allowed
+    plans.invalidate_review(db)
+    assert not ev_schedule.home_energy_available(db, settings, CAR, NOW)
+
+
+def test_unknown_location_pauses_sales_without_inventing_ev_demand(db, settings):
+    settings.vehicles = [CAR]
+    reading(db, NOW, 45, True)
+    fid, points, _ = forecast.build(db, settings, NOW)
+    assert points[0]['ev_kwh'] == 0
+    assert [p['ev_charging'] for p in points[:3]] == [True, True, False]
+    assert forecast.planning_points(db, fid)[0]['ev_charging']
+    assert optimizer.split_points(settings, points)[0]['ev_charging']
+    _, stale, _ = forecast.build(db, settings, NOW + timedelta(minutes=26))
+    assert not stale[0]['ev_charging']

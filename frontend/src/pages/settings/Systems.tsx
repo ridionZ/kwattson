@@ -293,7 +293,7 @@ function toDraft(s: any): Draft {
     id: s.id, name: s.name, plugin: s.plugin, plugin_config: { ...(s.plugin_config ?? {}) }, enabled: s.enabled, coupling: s.coupling,
     ac_kw: str(s.ac_kw), pv_kwp: str(s.pv_kwp), pv_dc_max_kw: str(s.pv_dc_max_kw), hasBattery: !!b,
     capacity_kwh: str(b?.capacity_kwh ?? 10), charge_kw: str(b?.charge_kw ?? 5), discharge_kw: str(b?.discharge_kw ?? 5),
-    reserve_pct: str(b?.reserve_pct ?? 20), hard_floor_pct: str(b?.hard_floor_pct ?? 10),
+    reserve_pct: str(b?.reserve_pct ?? 20), hard_floor_pct: str(b?.hard_floor_pct ?? Math.min(10, b?.reserve_pct ?? 20)),
     site_meter: s.site_meter, controllable: s.controllable, battery_extra: b ? { ...b } : {},
   };
 }
@@ -320,11 +320,11 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
   const [step, setStep] = useState(editId ? 1 : 0);
   const [draft, setDraft] = useState<Draft>(() => existing ? toDraft(existing) : {
     id: '', name: '', plugin: '', plugin_config: {}, enabled: true, coupling: 'dc', ac_kw: '', pv_kwp: '', pv_dc_max_kw: '', hasBattery: true,
-    capacity_kwh: '', charge_kw: '', discharge_kw: '', reserve_pct: '', hard_floor_pct: '', site_meter: !(doc.settings.systems as any[]).some((s) => s.site_meter), controllable: false, battery_extra: {},
+    capacity_kwh: '', charge_kw: '', discharge_kw: '', reserve_pct: '20', hard_floor_pct: '', site_meter: !(doc.settings.systems as any[]).some((s) => s.site_meter), controllable: false, battery_extra: {},
   });
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [tested, setTested] = useState<'ok' | 'skipped' | null>(editId ? 'skipped' : null);
-  const [reported, setReported] = useState<Partial<Pick<Draft, 'ac_kw' | 'reserve_pct' | 'capacity_kwh'>>>({});
+  const [reported, setReported] = useState<Partial<Pick<Draft, 'ac_kw' | 'hard_floor_pct' | 'capacity_kwh'>>>({});
   const [hardware, setHardware] = useState<Record<string, any>>({});
   const [connectionWarnings, setConnectionWarnings] = useState<string[]>([]);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -344,16 +344,16 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
   function set(patch: Partial<Draft>) {
     if (step < 2) resetTest();
     // Once an owner edits a discovered rating, the field stays fully editable, including blank.
-    if ('ac_kw' in patch || 'reserve_pct' in patch || 'capacity_kwh' in patch) {
-      setReported(previous => ({ ...previous, ...('ac_kw' in patch ? { ac_kw: undefined } : {}), ...('reserve_pct' in patch ? { reserve_pct: undefined } : {}), ...('capacity_kwh' in patch ? { capacity_kwh: undefined } : {}) }));
+    if ('ac_kw' in patch || 'hard_floor_pct' in patch || 'capacity_kwh' in patch) {
+      setReported(previous => ({ ...previous, ...('ac_kw' in patch ? { ac_kw: undefined } : {}), ...('hard_floor_pct' in patch ? { hard_floor_pct: undefined } : {}), ...('capacity_kwh' in patch ? { capacity_kwh: undefined } : {}) }));
     }
     setDraft((previous) => ({ ...previous, ...patch }));
   }
 
   const discoverySummary = [reported.ac_kw && ('an inverter rating of ' + reported.ac_kw + ' kW'),
     reported.capacity_kwh && ('a battery capacity of ' + reported.capacity_kwh + ' kWh'),
-    reported.reserve_pct && ('a grid-connected reserve of ' + reported.reserve_pct + '%')].filter(Boolean).join(' and ');
-  const hardwareDraft = { ...draft, ac_kw: draft.ac_kw || reported.ac_kw || '', reserve_pct: draft.reserve_pct || reported.reserve_pct || '', capacity_kwh: draft.capacity_kwh || reported.capacity_kwh || '' };
+    reported.hard_floor_pct && ('a grid-connected hard floor of ' + reported.hard_floor_pct + '%')].filter(Boolean).join(' and ');
+  const hardwareDraft = { ...draft, ac_kw: draft.ac_kw || reported.ac_kw || '', hard_floor_pct: draft.hard_floor_pct || reported.hard_floor_pct || '10', capacity_kwh: draft.capacity_kwh || reported.capacity_kwh || '' };
   const hardwareWarnings = [...connectionWarnings];
   if (hardware.work_modes?.length) {
     const missing = ['SelfUse', 'Feedin', 'ForceCharge', 'ForceDischarge'].filter(mode => !hardware.work_modes.includes(mode));
@@ -412,7 +412,7 @@ function SystemWizard({ editId, onClose }: { editId?: string; onClose: () => voi
       const hw = r.hardware ?? {};
       setReported({
         ...(typeof hw.ac_kw === 'number' ? { ac_kw: String(hw.ac_kw) } : {}),
-        ...(typeof hw.reserve_pct === 'number' ? { reserve_pct: String(hw.reserve_pct) } : {}),
+        ...(typeof hw.hard_floor_pct === 'number' ? { hard_floor_pct: String(hw.hard_floor_pct) } : {}),
         ...(typeof hw.capacity_kwh === 'number' ? { capacity_kwh: String(hw.capacity_kwh) } : {}),
       });
       setHardware(hw);
