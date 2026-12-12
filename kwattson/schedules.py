@@ -17,6 +17,11 @@ def bounded_action(row, system_id):
     action = (systems.get(system_id) or {}).get('command') or {'mode': 'self_use', 'power_kw': 0}
     if action['mode'] != 'force_charge':
         return action
+    # A free window commands the battery charge limit, not the planned net
+    # import. Scaling it down to the house load would trickle-charge.
+    if (row.get('buy_rate') == 0 and (action.get('power_kw') or 0) > .1
+            and (row.get('import_kwh') or 0) > .1 * row['hours']):
+        return action
     budget = max(0, row.get('import_kwh') or 0) / row['hours']
     requested = action.get('power_kw') or 0
     total = sum(max(0, (data.get('command') or {}).get('power_kw') or 0) for data in systems.values()

@@ -3,9 +3,8 @@
 Physical model per interval i and system s (all energies kWh in the interval):
 
     pv_ac + pv_bat + curtailed = pv_forecast             DC PV split
-    pv_ac + discharge (+ pv_bat if AC-coupled) <= ac_kw*h   inverter AC output limit
-    grid_bat <= ac_kw*h                                    inverter AC input (grid charging)
-    pv_bat + grid_bat <= charge_kw*h * y_charge           battery charge limit (DC)
+    pv_ac + discharge (+ pv_bat if AC-coupled) <= ac_kw*h   PV-to-AC conversion limit
+    pv_bat + grid_bat <= charge_kw*h * y_charge           shared DC charge limit
     discharge <= discharge_kw*h * (1 - y_charge)          no simultaneous charge/discharge
     soc_i = soc_(i-1) + eta*(pv_bat + grid_bat) - discharge/eta
 
@@ -13,10 +12,13 @@ Site:
     sum_s(pv_ac + discharge - grid_bat) + import = load + export
     import <= grid_import_kw*h * y_import ; export <= export_kw*h * (1 - y_import)
 
-Because PV can reach the battery on the DC side, PV above an inverter's AC
-limit is only curtailed when the battery is full or at its charge limit. The
-optimiser therefore keeps battery headroom ahead of peak sun when that is worth
-more than filling it early ("export_priority" action).
+On a DC-coupled hybrid the AC figure (about 9.9 kW here) limits only PV converted
+to AC for the house or export. PV charges the battery on the DC bus up to
+charge_kw (10.9 kW) without using that AC limit, and the house can import at the
+same time. Grid power tops the battery up only within the same 10.9 kW:
+PV 11 kW and a 4 kW house means 10.9 kW from PV into the battery, about 0.1 kW
+of PV to AC, and the house on the free grid. The inverter does that in
+ForceCharge; SelfUse spends the PV on the house first and imports nothing.
 
 Objective: import cost - export credit + wear*discharge - value of energy left
 at the horizon end. A second solve prefers earlier stored energy without
@@ -232,7 +234,7 @@ def self_use(settings: Settings, points, prices, initial: dict[str, float], *, p
             eta = math.sqrt(b.round_trip_efficiency)
             target = min(b.max_soc_pct, action.get('target_soc') or b.max_soc_pct)
             charge = max(0, min((target / 100 * b.capacity_kwh - soc[s.id]) / eta,
-                                b.charge_kw * h - d['pv_bat'], action['power_kw'] * h, s.ac_kw * h,
+                                b.charge_kw * h - d['pv_bat'], action['power_kw'] * h,
                                 settings.site.grid_import_kw * h - imp + exp))
             soc[s.id] += charge * eta
             imp += charge
@@ -354,7 +356,9 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 ceiling = b.capacity_kwh * b.max_soc_pct / 100
                 start = initial.get(s.id, floor)
                 sv['pv_bat'] = m.var(hi=pv)
-                sv['grid_bat'] = m.var(hi=min(s.ac_kw, b.charge_kw) * h if p['charge_allowed'] else 0)
+                # Grid top-up shares the DC charge limit with PV. It is not capped
+                # by the PV-to-AC rating; the house import is a separate flow.
+                sv['grid_bat'] = m.var(hi=b.charge_kw * h if p['charge_allowed'] else 0)
                 sv['dis'] = m.var(cost=b.wear_cents_per_kwh / 100, hi=0 if hold else min(b.discharge_kw, s.ac_kw) * h)
                 # Never plan below the current level if already under the floor (no invented energy).
                 sv['soc'] = m.var(lo=min(floor, start), hi=max(ceiling, start))
@@ -554,7 +558,7 @@ def label_actions(settings: Settings, intervals: list[dict]):
                                  and d['pv_bat'] > 0.1 * h and d['pv_ac'] + 0.05 * h < r['p']['load_kwh'])
             # The planning reserve is a target, not a level to sell through. Near it,
             # cover the house and keep the margin for a forecast that was too low.
-            near_reserve = d['soc_pct'] <= b.reserve_pct + 2
+            near_reserve = d['soc_pct'] <= max(b.reserve_pct + 2, b.inverter_floor_pct() + 3)
             if grid_charge > 0.1 * h or solar_for_battery:
                 mode = 'force_charge'
             elif (not near_reserve and d['dis'] > 0.1 * h and battery_export and d.get('export_floor_pct') is not None):
@@ -566,12 +570,19 @@ def label_actions(settings: Settings, intervals: list[dict]):
                 mode = 'hold'
             else:
                 mode = 'self_use'
-            # ForceCharge limits AC grid input. PV charging is additional and
-            # must not be added to the inverter's grid-import allowance.
+            # Paid ForceCharge power is only the planned grid-to-battery flow.
+            # Adding the PV would make the inverter import that power. A free
+            # window is different: command the battery charge limit so PV fills
+            # it first and the grid tops up whatever is left, while the house
+            # stays on the grid. A small fdPwr leaves the inverter in a trickle.
             power = grid_charge / h if mode == 'force_charge' else d['dis'] / h if mode == 'force_discharge' else 0.0
-            if mode == 'force_charge':
-                power = math.floor(power * 100 + EPS) / 100
             target = round(d['soc_pct'], 1)
+            if mode == 'force_charge' and r['price']['buy'] <= EPS:
+                power = b.charge_kw
+                target = b.max_soc_pct
+            elif mode == 'force_charge':
+                power = min(power, b.charge_kw)
+                power = math.floor(power * 100 + EPS) / 100
             if mode == 'force_discharge':
                 target = max(target, math.ceil(d['export_floor_pct'] * 10 - EPS) / 10)
             commands[s.id] = dict(mode=mode, power_kw=round(power, 2), target_soc=target)

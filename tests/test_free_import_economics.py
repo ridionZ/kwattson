@@ -99,6 +99,19 @@ def test_failed_early_fill_solve_retains_verified_financial_solution(db,settings
     assert result['summary']['financial_objective_aud'] is not None
 
 
+def test_export_priority_stays_off_while_the_battery_is_on_the_floor(settings):
+    battery = settings.systems[0].battery.model_copy(update={'reserve_pct': 10, 'hard_floor_pct': 10})
+    settings.systems[0].battery = battery
+    p = dict(ts='2026-12-12T00:30:00+00:00', hours=0.5, load_kwh=0.8, lead_minutes=0)
+    row = dict(p=p, price={'buy': 0.269, 'sell': 0.05, 'label': 'Off-Peak',
+                           'imports': [{'rate': 0.269, 'group': None}], 'exports': [{'rate': 0.05, 'group': None}]},
+               imp=0, exp=1.5,
+               systems={'main': dict(pv_ac=2.3, pv_bat=0.2, grid_bat=0, dis=0, curt=0, soc_kwh=5.5, soc_pct=13)},
+               base={'soc': {'main': 5.5}, 'curtailed': 0})
+    optimizer.label_actions(settings, [row])
+    assert row['commands']['main']['mode'] != 'export_priority'
+
+
 def test_free_house_import_keeps_solar_in_the_battery(settings):
     """The Saturday free window: PV fills the battery and the house is imported at 0c.
 
@@ -116,7 +129,10 @@ def test_free_house_import_keeps_solar_in_the_battery(settings):
     optimizer.label_actions(settings, [row])
     command = row['commands']['main']
     assert command['mode'] == 'force_charge'
-    assert command['power_kw'] == 0
+    # Free grid: tell the inverter to charge at the battery limit. PV fills that
+    # first; the grid only tops up what PV does not cover, and the house stays imported.
+    assert command['power_kw'] == pytest.approx(settings.systems[0].battery.charge_kw)
+    assert command['target_soc'] == settings.systems[0].battery.max_soc_pct
     assert 'solar stays in the battery' in row['reason']
     assert '0.0c' in row['reason']
 
@@ -131,6 +147,21 @@ def test_force_charge_replay_imports_the_house_and_stores_solar(settings):
     # A tenth of a kWh of solar above the charge limit is exported and nets off the import.
     assert sum(row['import_kwh'] for row in replay) == pytest.approx(1.7, abs=.05)
     assert replay[-1]['soc']['main'] - 6 > 9  # solar went into the battery, not the house load
+
+
+def test_dc_free_window_charges_at_the_battery_limit_and_imports_the_house(db, settings):
+    """PV 11 kW, AC limit 9.9 kW, house 4 kW: battery takes 10.9 kW of PV, house imports."""
+    settings = setup(settings, capacity=42, charge=10.9, export=5)
+    settings.systems[0].ac_kw = 9.9
+    settings.site.grid_import_kw = 10
+    # Later paid hours make a full battery worth more than selling the solar at 5c.
+    result = run(db, settings, points([(11, 4), (11, 4), (11, 4)] + [(0, 8)] * 6), 2)
+    free = result['intervals'][0]
+    assert free['commands']['main']['mode'] == 'force_charge'
+    assert free['commands']['main']['power_kw'] == pytest.approx(10.9)
+    assert free['systems']['main']['pv_bat'] == pytest.approx(10.9, abs=0.15)
+    assert free['systems']['main']['pv_ac'] <= 9.9 + 1e-6
+    assert free['import_kwh'] == pytest.approx(4, abs=0.4)
 
 
 def test_solar_charging_does_not_authorise_paid_grid_import(db,settings):
@@ -153,12 +184,9 @@ def test_force_charge_power_is_grid_input_not_grid_plus_solar(db,settings):
     charge=result['intervals'][0]
     assert charge['commands']['main']['mode']=='force_charge'
     assert charge['systems']['main']['pv_bat'] > 0
-    assert charge['commands']['main']['power_kw'] <= charge['import_kwh']/charge['hours'] + .001
-    assert charge['commands']['main']['power_kw'] < charge['charge_kwh']/charge['hours']
-    source=optimizer.split_points(settings,points([(2,0),(0,4)]))
-    replay=optimizer.self_use(settings,source,optimizer.price_points(settings,source),{'main':0},
-                              programs=[r['commands'] for r in result['intervals']])
-    assert replay[0]['import_kwh'] <= charge['import_kwh']+.01
+    # Free hour: the command is the battery charge limit, not PV plus grid.
+    assert charge['commands']['main']['power_kw'] == pytest.approx(settings.systems[0].battery.charge_kw)
+    assert charge['import_kwh'] <= settings.site.grid_import_kw * charge['hours'] + .01
 
 
 def test_paid_import_is_still_allowed_when_it_is_financially_required(db,settings):
@@ -171,3 +199,5 @@ def test_paid_import_is_still_allowed_when_it_is_financially_required(db,setting
     first=result['intervals'][0]
     assert first['commands']['main']['mode']=='force_charge'
     assert first['import_kwh']>3.9
+    # Paid power stays the planned grid flow. It is not bumped to the charge limit.
+    assert first['commands']['main']['power_kw'] == pytest.approx(first['grid_charge_kwh']/first['hours'], abs=.02)

@@ -68,6 +68,23 @@ def test_scheduler_waits_for_matching_enabled_group_without_rewriting(monkeypatc
         ]
 
 
+def test_free_window_charge_does_not_write_the_expected_soc_as_the_minimum():
+    """11:19 hold at a planned 81% must not become FoxESS minSocOnGrid 81."""
+    battery = BatterySpec(capacity_kwh=41.93, charge_kw=10.9, discharge_kw=9.9, reserve_pct=20, hard_floor_pct=10)
+    fox = FoxESSCloud(SimpleNamespace(timezone='Australia/Brisbane'), FoxConfig(serial='example'),
+                      SimpleNamespace(battery=battery, ac_kw=9.9))
+    start = utcnow().replace(second=0, microsecond=0)
+    charge = BatteryCommand('force_charge', start, start + timedelta(minutes=30), power_kw=1.5, target_soc=81)
+    group = fox._group(charge)
+    assert group['workMode'] == 'ForceCharge'
+    assert group['extraParam']['fdPwr'] == 1500
+    assert group['extraParam']['minSocOnGrid'] == 10
+    assert group['extraParam']['maxSoc'] == 81
+    held = fox._group(BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=81, target_soc=81))
+    assert held['workMode'] == 'SelfUse'
+    assert held['extraParam']['minSocOnGrid'] == 10
+
+
 @pytest.mark.parametrize('mode', ['force_charge', 'force_discharge'])
 @pytest.mark.parametrize('properties, expected_w', [
     ({'fdpwr': {'unit': 'W', 'range': {'max': 10500}}}, 10500),
