@@ -46,7 +46,8 @@ def _points(db: Database, settings: Settings, day, until_hour: int | None = None
             if potential > solar:
                 solar, reconstructed = potential, reconstructed + 1
         points.append(dict(ts=r['ts'], hours=hours, lead_minutes=i * 30, load_kwh=r['load_kwh'], house_kwh=r['load_kwh'] - r['ev_kwh'],
-                           house_p10=0, house_p90=0, ev_kwh=r['ev_kwh'], solar_kwh=solar, solar_p10=solar, solar_p90=solar,
+                           house_p10=0, house_p90=0, ev_kwh=r['ev_kwh'], ev_charging=r['ev_kwh'] > .1 * hours,
+                           solar_kwh=solar, solar_p10=solar, solar_p90=solar,
                            solar_by_system=_split_solar(settings, solar), temperature=None))
     # Coverage affects the day-level inclusion threshold. Keep clock intervals
     # contiguous when using the following day to estimate future demand.

@@ -62,7 +62,9 @@ vehicles, holidays, overrides, confidence, weather freshness).
 saved in each local hour. Point and interval detail follows the diagnostic or compact windows in ALGORITHMS.md.
 The model records an alternate forecast for changed half-hours in its first day.
 `model.planning_inputs_version=1` and `model.planning_inputs[ts]` preserve the exact risk-adjusted
-`load_kwh` and explicitly planned `planned_ev_kwh` used by the optimiser. The stored `solar_by_system`
+`load_kwh` and explicitly planned `planned_ev_kwh` used by the optimiser. The latter includes
+saved future charges and active owner-requested sessions, excludes routine weekday expectations,
+and does not double-count overlapping plans for one vehicle. The stored `solar_by_system`
 already contains the risk-adjusted PV split, while `solar_kwh` is the centre estimate used for scoring.
 Use `forecast.planning_points(db, forecast_id)` to restore planner inputs. Older forecasts lack these
 two load fields and cannot be replayed exactly without additional evidence; do not silently substitute

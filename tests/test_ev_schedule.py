@@ -185,8 +185,35 @@ def test_schedule_forecast_places_only_the_saved_window(db, settings):
     identity, data = save_schedule(db, settings)
     session = dict(id=identity, kind='ev_charge_now', starts=stamp(NOW), expires=stamp(DEPART), data=data)
     slots = [(MIDNIGHT + timedelta(minutes=30*i), .5) for i in range(-1, 3)]
-    energy, _, _ = forecast.ev_plan(db, settings, NOW, slots, [], [session])
+    energy, planned, _ = forecast.ev_plan(db, settings, NOW, slots, [], [session])
     assert energy == pytest.approx([0, 3.2, 3.2, 0])
+    assert planned == pytest.approx(energy)
+
+
+def test_routine_ev_expectation_is_not_an_explicit_charge(db, settings):
+    car = CAR.model_copy(deep=True)
+    car.target_pct = 100
+    car.schedule.days = [NOW.astimezone(ZONE).weekday()]
+    car.schedule.start_hour = NOW.astimezone(ZONE).hour
+    settings.vehicles = [car]
+    reading(db, NOW, 83.2, False, plugged=False)
+    slots = [(NOW + timedelta(minutes=30*i), .5) for i in range(4)]
+    energy, planned, evidence = forecast.ev_plan(db, settings, NOW, slots, [], [])
+    assert sum(energy) > 0, 'Keep expected household energy demand in the forecast'
+    assert sum(planned) == 0, 'An ordinary weekday habit is not an owner-requested charge'
+    assert not evidence[car.id]['possibly_charging']
+
+
+def test_explicit_session_and_saved_charge_do_not_double_count_planned_energy(db, settings):
+    settings.vehicles = [CAR]
+    identity, data = save_schedule(db, settings)
+    session = dict(id=identity, kind='ev_charge_now', starts=stamp(NOW), expires=stamp(DEPART), data=data)
+    booked = dict(id=identity+1, kind='ev_charge_planned', starts=stamp(MIDNIGHT),
+                  expires=stamp(MIDNIGHT+timedelta(hours=1)), data={'vehicle_id':CAR.id})
+    slots = [(MIDNIGHT + timedelta(minutes=30*i), .5) for i in range(-1, 3)]
+    energy, planned, _ = forecast.ev_plan(db, settings, NOW, slots, [], [session, booked])
+    assert energy == pytest.approx([0, 3.2, 3.2, 0])
+    assert planned == pytest.approx(energy)
 
 
 def test_manual_schedule_does_not_hide_observed_charging_or_confirm_a_stop(db, settings):

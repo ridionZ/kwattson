@@ -287,3 +287,30 @@ def test_peak_window_export_is_capped_at_meter_after_local_load(db, settings):
     assert max(r['export_kwh'] / r['hours'] for r in peak) == pytest.approx(5.0)
     assert any((r['systems']['main']['pv_ac'] + r['discharge_kwh']) / r['hours'] > 5.1
                for r in peak if r['export_kwh'] / r['hours'] > 4.99)
+
+
+@pytest.mark.parametrize('evidence', ['routine', 'planned', 'observed'])
+def test_routine_ev_demand_retains_reserve_without_vetoing_peak_exports(db, settings, evidence):
+    s = solarmax(settings)
+    source = sunny_points(START, peak_kw=0, house_daily=12)
+    for p in source:
+        hour = datetime.fromisoformat(p['ts']).astimezone(ZONE).hour
+        if 18 <= hour < 23:
+            p['ev_kwh'] = 1.8 * p['hours']
+            p['load_kwh'] += p['ev_kwh']
+            p['planned_ev_kwh'] = p['ev_kwh'] if evidence == 'planned' else 0
+            p['ev_charging'] = evidence == 'observed'
+    result = run(db, s, source, soc_pct=90)
+    check_physics(s, result, source)
+    peak = [r for r in result['intervals'] if r['sell'] == .15]
+    if evidence != 'routine':
+        assert all(r['action'] != 'force_discharge' for r in peak)
+        assert sum(r['export_kwh'] for r in peak) < .001
+    else:
+        sales = [r for r in peak if r['action'] == 'force_discharge']
+        assert sales, 'Routine weekday expectations must not block the premium export period'
+        assert sum(r['export_kwh'] for r in sales) > .1
+        for r in sales:
+            flow = r['systems']['main']
+            assert flow['soc_pct'] >= flow['export_floor_pct'] - 1e-5
+            assert not flow['ev_charging']

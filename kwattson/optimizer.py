@@ -46,7 +46,7 @@ from .dispatch import house_reserves, overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.18'
+VERSION = 'milp-dc-coupled-v1.19'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -382,7 +382,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
         night = overnight[i]
         sale = None
         if (battery_capacity and p['export_allowed'] and night is not None and not no_battery_export
-                and not p.get('ev_charging') and p['ev_kwh'] <= .1 * h):
+                and not p.get('ev_charging') and p.get('planned_ev_kwh', 0) <= .1 * h):
             sale = m.var(integer=True, hi=1)
         m.add({**{j: 1 for j in v['imp']}, y_import: -settings.site.grid_import_kw * h}, hi=0)
         m.add({**{j: 1 for j in v['exp']}, y_import: settings.site.export_kw * h}, hi=settings.site.export_kw * h)
@@ -619,7 +619,7 @@ def label_actions(settings: Settings, intervals: list[dict], *, owner_hold=False
             # cover the house and keep the margin for a forecast that was too low.
             start_kwh = d['soc_kwh'] - (d['pv_bat'] + d['grid_bat']) * math.sqrt(b.round_trip_efficiency)
             near_reserve = min(d['soc_pct'], start_kwh * 100 / b.capacity_kwh) <= max(b.reserve_pct + 2, b.inverter_floor_pct() + 3)
-            car_charging = r['p'].get('ev_charging', False) or r['p'].get('ev_kwh', 0) > .1 * h
+            car_charging = r['p'].get('ev_charging', False) or r['p'].get('planned_ev_kwh', 0) > .1 * h
             d['ev_charging'] = car_charging
             if grid_charge > 0.1 * h or solar_for_battery:
                 mode = 'force_charge'

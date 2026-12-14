@@ -237,7 +237,13 @@ feed-in credit to protect charging before the free cutoff; it does not guarantee
 available time, power, weather or device behaviour make the target unreachable.
 The simulator and adoption replay use the hard floor for ordinary household discharge.
 Scheduled EV demand counts toward the export reserve. The planner avoids forced battery sales
-and feed-in priority while the car is forecast to charge. A charging report from the past
+and feed-in priority during explicitly planned charging. Planner v1.19 distinguishes this
+from a routine weekday charging forecast: expected demand still counts toward the overnight
+reserve, but does not prohibit profitable export of genuine surplus throughout that time.
+EV session forecast v6 includes an active owner-requested session in explicitly planned demand,
+without double-counting overlapping saved charges. The load forecast version advances to v10
+to identify these updated planning inputs; the household profile fitting is unchanged.
+A charging report from the past
 25 minutes with unknown location also pauses these sales for the next hour of the plan,
 unless the meter rules out home charging. It adds no unverified energy to household load.
 
