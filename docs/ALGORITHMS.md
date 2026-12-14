@@ -28,8 +28,11 @@ Energy counters and power readings can disagree even with full coverage.
 - EV charging power is taken from the vehicle plugin, or estimated (charger kW) when the car reports
   charging at home (`ev_estimated=1`). It is subtracted from load to learn *house* load.
 
-## 2. Forecast (`forecast.py`, version `profile-temperature-v9+hourly-ratio-v5+ev-session-v5`)
+## 2. Forecast (`forecast.py`, version `profile-temperature-v12+hourly-ratio-v5+ev-session-v7`)
 Weather-enabled plans use forecasts fetched within 24 hours. Within that limit, records older than six hours get a conservative blend of higher load and lower solar. Missing or older hourly records use the fallback. Early accuracy uses the same error calculation as the final daily evaluation, counting only finished half-hours with at least 25 minutes of measurements. The comparison charts use those same complete slots and show delivered solar even when output was limited. Electricity use includes the EV. Battery percentage pairs the original plan’s end-of-slot projection with the recorded site battery level, including in monitoring mode.
+
+Load model v12 fits heating and cooling coefficients by name so each retains the correct
+meaning when only one has enough observations. The sample thresholds are unchanged.
 
 **House load**, per half-hour slot:
 `profile[day type, slot] + b_cool·(CDD − CDD_ref) + b_heat·(HDD − HDD_ref)`
@@ -178,7 +181,7 @@ halfway to p10; `optimistic` the opposite.
 **Evaluation**: after 25 h, each forecast's first 24 h is scored against observed intervals
 (`evaluations`: MAE, bias, band coverage for house and solar).
 
-## 3. Planner (`optimizer.py`, version `milp-dc-coupled-v1`)
+## 3. Planner (`optimizer.py`, version `milp-dc-coupled-v1.21`)
 Mixed-integer linear program solved by HiGHS (SciPy) over the forecast horizon (48 h, first step
 partial, then half-hours). See the module docstring for the full constraint list. Key ideas:
 - Per system: PV splits into AC output, battery (DC) and curtailment; AC output (PV + discharge)
@@ -203,6 +206,10 @@ partial, then half-hours). See the module docstring for the full constraint list
   credit, but the model never assumes simultaneous buying and selling at the site meter.
   Today's used allowance includes the current partially elapsed half-hour, with unknown elapsed
   coverage conservatively valued at the connection limit.
+- Planner v1.21 uses the same grid charging limit in the solver, command generation and
+  replay. For AC coupling, the lower of inverter and battery ratings applies. DC hybrids
+  use the battery charge rating. Both share battery capacity with incoming solar and
+  respect the site import limit. An invalid interval length disables automatic grid charging.
 - Before selling battery power, keep enough energy for household demand and planned EV
   charging until the next economical refill. For each export rate, work backwards through
   the forecast. Reset the running total wherever the import price is at most the sale
@@ -210,8 +217,7 @@ partial, then half-hours). See the module docstring for the full constraint list
   needs a refill at 13.5c or less. Each interval reserves only the demand that follows it.
   Keep the planning reserve separate from the inverter minimum (`minSocOnGrid`, normally
   10%). The house can draw on this gap when actual demand exceeds the forecast.
-  Automatic self-use writes the hard floor to
-  `minSocOnGrid`. Only an explicit owner hold can temporarily raise it to a measured level.
+  Only an explicit owner hold can temporarily raise the self-use minimum to a measured level.
   The scheduler restores the hard floor after an owner hold or manual export. Legacy installations
   keep the old minimum as the hard floor. A legacy 10% minimum gains a 20% planning reserve.
   The changed system definition requires commissioning again before automatic control resumes.

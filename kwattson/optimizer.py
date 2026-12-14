@@ -46,7 +46,7 @@ from .dispatch import house_reserves, overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.20'
+VERSION = 'milp-dc-coupled-v1.21'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -635,10 +635,11 @@ def label_actions(settings: Settings, intervals: list[dict], *, owner_hold=False
             power = d['dis'] / h if mode == 'force_discharge' else 0.0
             target = round(d['soc_pct'], 1)
             if mode == 'force_charge':
-                power = min(grid_charge / h, b.charge_kw)
+                power = _grid_charge_limit(s)
                 if unlimited_free:
-                    power = _grid_charge_limit(s)
                     target = b.max_soc_pct
+                else:
+                    power = min(power, grid_charge / h)
                 power = math.floor(power * 100 + EPS) / 100
             elif mode == 'hold':
                 target = None  # Only a measured level can authorise an owner hold.

@@ -44,7 +44,7 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals, solar_limited
 
-LOAD_VERSION = 'profile-temperature-v11'
+LOAD_VERSION = 'profile-temperature-v12'
 SOLAR_VERSION = 'hourly-ratio-v5'
 VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v7'
 WEATHER_PREFERRED_HOURS = 6
