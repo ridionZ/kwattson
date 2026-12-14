@@ -66,9 +66,35 @@ deadline, target or 100% when the battery level is available. The charging estim
 reported power when plausible, otherwise a median rate from battery gains during recent charging
 sessions. With too little history it uses the vehicle's configured charger power. A manually entered
 starting percentage can inform estimates. Stops based on charge level require a recent vehicle reading.
-Without a quick-action session, an actively charging car is forecast to reach its configured target,
-and other sessions follow `schedule.days` and `start_hour`. The first session is sized from battery
-level when available, then from weekly km × kWh/100km ÷ sessions. Away overrides/holidays remove sessions.
+Without an automatic session, observed home charging is forecast to continue to 100% (an upper
+bound, not a change to the car's own limit). Normal plug-in charging is unmanaged: no automatic
+start or stop is sent. Routine demand follows `schedule.days` and `start_hour` only while the
+latest available battery percentage is at or below `forecast_charge_below_pct` (default 50%).
+Explicit plans and observed charging override this threshold. Projected SOC advances as energy
+is allocated, without changing the recorded starting SOC. Unknown SOC uses weekly driving energy.
+Away overrides/holidays remove sessions. Forecast load v11 / EV session v7 and planner v1.20 record
+this changed demand assumption.
+
+The car controls offer an explicit **Free charging only (24 hours)** restriction while charging.
+This replaces automatic sessions for that car, preserves its own charge limit, and uses zero-price grid
+power within the remaining allowance, or solar/home battery surplus above household reserves.
+The existing surplus controller requires settled meter samples and applies restart hysteresis.
+The restriction lasts exactly 24 hours; repeated enable requests do not extend it. Only a stop
+issued by this restriction authorises its later restart. Expiry or cancellation restores normal
+charging if it paused the same connected home session. Unplugging or contradictory home-meter
+evidence suspends control; a new connection cannot inherit an old pending restart. Manual controls
+cancel the restriction. Clearing an owned native timer must succeed before replacement control;
+user-created car timers are untouched. This restriction needs kWattson and the car connection online.
+Unconfirmed commands have bounded retries and one attention alert; permission revocation at expiry
+ends the restriction and asks the owner to resume charging if needed.
+
+Positive GPS seen on arrival is carried into a connection if no more than ten minutes old and not
+older than a known departure. Positive home evidence persists while continuously plugged in, even
+when garage GPS disappears. Actual disconnection clears it; unknown plug polls cannot keep old
+connection evidence fresh indefinitely. Negative GPS never rules out home, while sustained aligned
+car power greater than whole-home demand still can. Fresh MG receipt-dated charging state can animate
+the home-to-EV direction with independently confirmed home evidence; it does not invent a verified
+device timestamp or watts. Unknown power remains unknown. A plan assumption alone cannot animate.
 
 The paid-grid estimate uses the latest plan's forecast imports, curtailed and exported solar, tariff
 tiers and remaining daily allowance. A plan covering the full session is required. The estimate can

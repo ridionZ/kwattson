@@ -17,7 +17,7 @@ export default function VehicleControls({ vehicle: v, climate = false }: { vehic
   const now = useNow();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState<'charge' | 'climate' | 'home' | null>(null);
+  const [confirm, setConfirm] = useState<'charge' | 'climate' | 'home' | 'free' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [temperature, setTemperature] = useState(22);
   const [minutes, setMinutes] = useState(10);
@@ -26,18 +26,19 @@ export default function VehicleControls({ vehicle: v, climate = false }: { vehic
   const climateFresh = reading && f.ageMinutes(reading.ts, now) <= 2 && reading.time_verified;
   const climateLabel = ({ on: 'AC on', off: 'AC off', fan: 'Fan only', defrost: 'Defrost on' } as Record<string, string>)[reading?.mode] ?? 'Climate status unknown';
 
-  async function send(action: 'start' | 'stop' | 'refresh' | 'climate-refresh' | 'climate-start' | 'climate-stop' | 'home') {
+  async function send(action: 'start' | 'stop' | 'refresh' | 'climate-refresh' | 'climate-start' | 'climate-stop' | 'home' | 'free' | 'normal') {
     setBusy(true);
     setError(null);
     try {
       const path = `/api/vehicles/${encodeURIComponent(v.id)}/`;
       if (action === 'refresh') await post(path + 'refresh');
+      else if (action === 'free' || action === 'normal') await post(path + 'charging-policy', {mode:action === 'free' ? 'free_only':'unrestricted'});
       else if (action === 'home') await post(path + 'home-verification', { acknowledge_interruption: true });
       else if (action === 'climate-refresh') await post(path + 'climate/refresh');
       else if (action.startsWith('climate-')) await post(path + 'climate', { action: action === 'climate-start' ? 'start' : 'stop', temperature_c: temperature, minutes });
       else await post(path + 'charge', { action });
       setConfirm(null);
-      toast(action.includes('refresh') ? 'Car reading refreshed.' : 'Request sent. Waiting for the car to confirm.');
+      toast(action.includes('refresh') ? 'Car reading refreshed.' : action === 'free' ? 'Free-only charging enabled for 24 hours.' : action === 'normal' ? 'Returning to normal charging.' : 'Request sent. Waiting for the car to confirm.');
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -47,6 +48,11 @@ export default function VehicleControls({ vehicle: v, climate = false }: { vehic
   }
 
   return <Box sx={{ mt: 1 }}>
+    {v.charging_policy?.mode === 'free_only' ? <Box sx={{mb:1.5}}>
+      <Typography variant="subtitle2">{v.charging_policy.ending ? 'Returning to normal charging' : `Free charging only until ${f.when(v.charging_policy.expires,now)}`}</Typography>
+      <Typography variant="body2" role="status">{v.charging_policy.reason}</Typography>
+      {can('member') && <Button size="small" disabled={busy || v.charging_policy.ending} onClick={() => void send('normal')}>Return to normal charging</Button>}
+    </Box> : <Typography variant="caption" component="p" sx={{mb:1}}>{v.charging_policy?.mode === 'scheduled' ? 'An automatic charging plan is active for this car.' : 'Normal charging: plug in and charge as usual. No automatic start or stop without an opted-in plan.'}</Typography>}
     {v.pending_charge && <Typography variant="caption" component="p" role="status">Waiting for confirmation: {v.pending_charge.action}</Typography>}
     {v.native_timer && <Typography variant="caption" component="p" color={v.native_timer.state === 'verified' ? 'text.secondary' : 'warning.main'}>
       {v.native_timer.state === 'verified' ? `Car timer confirmed: ${f.time(v.native_timer.desired.start)}–${f.time(v.native_timer.desired.end)}`
@@ -63,6 +69,7 @@ export default function VehicleControls({ vehicle: v, climate = false }: { vehic
         onClick={() => { setError(null); setConfirm('charge'); }}>Start charging</Button>}
       {v.can_stop_charging && <Button size="small" color="error" disabled={busy || (v.pending_charge?.action === 'stop' && f.ageMinutes(v.pending_charge.requested_at, now) < 1.5)}
         onClick={() => void send('stop')}>Stop charging</Button>}
+      {v.can_schedule_charging && v.reading?.charging === 1 && v.charging_policy?.mode !== 'free_only' && <Button size="small" variant="outlined" disabled={busy || !fresh} onClick={() => {setError(null);setConfirm('free');}}>Free charging only · 24 hours</Button>}
     </Stack>}
     {can('member') && v.can_stop_charging && <Typography variant="caption" component="p">Manual charging commands end this car's automatic charging plans.</Typography>}
     {climate && can('member') && v.can_schedule_charging && <Button size="small"
@@ -96,10 +103,10 @@ export default function VehicleControls({ vehicle: v, climate = false }: { vehic
           : 'Timed stopping needs kWattson and the car connection online. Climate use can reduce charging progress.'}
       </Typography>
     </Box>}
-    <ConfirmDialog open={confirm !== null} title={confirm === 'home' ? `Verify ${v.name} home charging?` : confirm === 'climate' ? `Start AC in ${v.name}?` : `Start charging ${v.name}?`}
-      confirm={confirm === 'home' ? 'Run one stop/restart test' : confirm === 'climate' ? 'Start AC' : 'Start charging'} cancelLabel="Cancel" busy={busy} error={error}
-      onConfirm={() => void send(confirm === 'home' ? 'home' : confirm === 'climate' ? 'climate-start' : 'start')} onClose={() => setConfirm(null)}>
-      <Typography>{confirm === 'home' ? 'This briefly stops and restarts charging while comparing whole-home power. It can interrupt charging away from home. A restart is attempted within three minutes; an unconfirmed restart raises an alert. The test will not repeat during this continuous connection.'
+    <ConfirmDialog open={confirm !== null} title={confirm === 'free' ? `Free-only charging for ${v.name}?` : confirm === 'home' ? `Verify ${v.name} home charging?` : confirm === 'climate' ? `Start AC in ${v.name}?` : `Start charging ${v.name}?`}
+      confirm={confirm === 'free' ? 'Enable for 24 hours' : confirm === 'home' ? 'Run one stop/restart test' : confirm === 'climate' ? 'Start AC' : 'Start charging'} cancelLabel="Cancel" busy={busy} error={error}
+      onConfirm={() => void send(confirm === 'free' ? 'free' : confirm === 'home' ? 'home' : confirm === 'climate' ? 'climate-start' : 'start')} onClose={() => setConfirm(null)}>
+      <Typography>{confirm === 'free' ? 'For the next 24 hours, charge at home using solar, available home battery energy or 0¢ grid power. The house reserve and free allowance are protected. This replaces automatic charge plans for this car and pauses control while away. Normal charging returns afterwards. Keep kWattson online to enforce the restriction and resume charging.' : confirm === 'home' ? 'This briefly stops and restarts charging while comparing whole-home power. It can interrupt charging away from home. A restart is attempted within three minutes; an unconfirmed restart raises an alert. The test will not repeat during this continuous connection.'
         : confirm === 'climate' ? `Set parked climate to ${temperature} °C for ${minutes} minutes. This uses the car battery and can reduce charging progress.`
         : `Charging starts now${status?.tariff?.buy != null ? `; the current grid rate is ${f.cents(status.tariff.buy)}/kWh` : ''}. This replaces automatic charging control for this car. Set a new charge plan if you want an automatic cutoff.`}</Typography>
     </ConfirmDialog>

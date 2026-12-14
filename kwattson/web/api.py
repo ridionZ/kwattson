@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import __version__, advice, battery_manual, ev_charging, ev_schedule, exports, forecast, home_charging, outcomes, vehicle_climate, vehicle_timer, weather
+from .. import __version__, advice, battery_manual, ev_charging, ev_policy, ev_schedule, exports, forecast, home_charging, outcomes, vehicle_climate, vehicle_timer, weather
 from ..devices import DEMO_PLUGINS, check_demo_plugin
 from ..config import EnergySystem, Vehicle, Settings, stamp, utcnow
 from ..control import commissioning_hash, current_status
@@ -110,6 +110,10 @@ class OverrideIn(ChargeOptions):
     kind: str = Field(pattern='^(hold|no_battery_export|reserve|ev_charge_now|ev_charge_planned|ev_away)$')
     start_at: str | None = Field(None, max_length=48)
     pct: float | None = Field(None, ge=0, le=100)
+
+
+class VehicleChargingPolicy(Body):
+    mode: Literal['free_only', 'unrestricted']
 
 class AnnotationIn(Body):
     start: str
@@ -379,6 +383,7 @@ async def status(request: Request):
                       native_timer=db.meta('vehicle_timers', {}).get(v.id),
                       native_timer_supported=vehicle_timer.capable(v),
                      home_charging=home_charging.status(db, v, now),
+                     charging_policy=ev_policy.status(db, v.id, now),
                      pending_charge=db.meta('ev_charge_pending', {}).get(v.id)) for v in settings.vehicles]
     try:
         today = outcomes.today_so_far(db, settings, now)
@@ -999,6 +1004,7 @@ async def vehicle_charge(vehicle_id: str, body: VehicleCharge, request: Request)
             if not live or live['plugged_in'] != 1:
                 raise HTTPException(409, 'Starting requires a fresh reading showing the car connected.')
         now = utcnow()
+        ev_policy.disable(db, vehicle_id, now, resume=False)
         # An explicit manual command replaces automatic charging control for this
         # car, so a background schedule cannot immediately undo the owner's action.
         home_charging.cancel_probe(db, vehicle_id, 'Owner issued a manual charging command')
@@ -1015,6 +1021,28 @@ async def vehicle_charge(vehicle_id: str, body: VehicleCharge, request: Request)
             engine.request_plan()
         db.audit('ev_manual_command', dict(vehicle_id=vehicle_id, action=body.action, command_id=command_id), actor(request))
         return {'command_id': command_id, 'status': 'pending', 'action': body.action}
+
+
+@router.post('/vehicles/{vehicle_id}/charging-policy')
+async def vehicle_charging_policy(vehicle_id: str, body: VehicleChargingPolicy, request: Request):
+    db, _, engine, runtime = ctx(request)
+    if not runtime.worker:
+        raise HTTPException(409, 'Temporary charging control needs the background worker running.')
+    async with engine.ev_lock:
+        settings = db.settings()
+        vehicle = charging_vehicle(settings, vehicle_id)
+        now = utcnow()
+        if body.mode == 'free_only':
+            try:
+                ev_policy.enable(db, vehicle, now)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+        else:
+            ev_policy.disable(db, vehicle_id, now)
+        engine.next['vehicles'] = 0
+        engine.request_plan()
+        db.audit('ev_charging_policy_changed', dict(vehicle_id=vehicle_id, mode=body.mode), actor(request))
+        return ev_policy.status(db, vehicle_id, now)
 
 
 @router.post('/vehicles/{vehicle_id}/home-verification')
@@ -1180,6 +1208,8 @@ async def add_override(body: OverrideIn, request: Request):
             settings = db.settings()
             v = charging_vehicle(settings, body.vehicle_id)
             until, data = charge_options(settings, v, now, body)
+            if (data.get('auto_schedule') or data.get('stop_at_limit')) and ev_policy.latest(db, v.id):
+                raise HTTPException(409, 'Return to normal charging before creating a different automatic car plan.')
             existing = next((r for r in ev_charging.sessions(db, now) if r['data'].get('vehicle_id') == v.id), None)
             if existing and existing['data'].get('auto_schedule') and not existing['data'].get('state'):
                 raise HTTPException(409, 'Cancel the current automatic charging schedule before replacing it.')
@@ -1215,7 +1245,11 @@ async def cancel_override(override_id: int, request: Request):
     db, _, engine, _ = ctx(request)
     async with engine.ev_lock:
         row = db.one('SELECT kind, data, expires FROM overrides WHERE id=? AND cancelled_at IS NULL', (override_id,))
-        data = decode(row['data']) if row and row['kind'] == 'ev_charge_now' else {}
+        data = decode(row['data']) if row and row['kind'] in ('ev_charge_now','ev_free_only') else {}
+        if row and row['kind'] == 'ev_free_only':
+            ev_policy.disable(db, data['vehicle_id'], utcnow())
+            engine.request_plan()
+            return {'status':'returning_to_normal'}
         if data.get('vehicle_id'):
             home_charging.cancel_probe(db, data['vehicle_id'], 'Owner cancelled the charging plan')
         if data.get('auto_schedule') and not data.get('state') and row['expires'] > stamp(utcnow() - ev_charging.END_GRACE):

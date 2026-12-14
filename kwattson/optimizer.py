@@ -46,7 +46,7 @@ from .dispatch import house_reserves, overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.19'
+VERSION = 'milp-dc-coupled-v1.20'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 

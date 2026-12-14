@@ -153,7 +153,7 @@ export default function Overview() {
         </Stack>}
         {selected?.kind === 'ev' && (vehicle ? <Stack spacing={2}>
           <Facts rows={[["Battery level", f.pct(vehicle.reading?.soc ?? vehicle.manual_soc)], ['Reading', vehicle.reading?.ts ? f.relative(vehicle.reading.ts, now) : '–'], ['Connection', vehicle.reading?.plugged_in === 1 ? 'Plugged in' : vehicle.reading?.plugged_in === 0 ? 'Unplugged' : '–']]} />
-          {(vehicle.reading?.time_verified === 0 || vehicle.reading?.time_verified === false) && <Typography variant="caption" color="text.secondary">The vehicle reports its state without a verified device timestamp. This reading cannot confirm live power flow.</Typography>}
+          {(vehicle.reading?.time_verified === 0 || vehicle.reading?.time_verified === false) && <Typography variant="caption" color="text.secondary">The vehicle reports its state without a verified device timestamp. Charging direction uses home confirmation; unknown power stays unknown.</Typography>}
           {vehicle.poll?.ok === false && <Alert severity="warning">{vehicle.poll.error || 'Vehicle reading unavailable'}</Alert>}
           {can('member') && <Button variant="contained" onClick={() => { setSelected(null); setCharging(vehicle); }}>Plan charging</Button>}
           <VehicleControls vehicle={vehicle} climate />

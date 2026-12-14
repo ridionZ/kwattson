@@ -37,6 +37,36 @@ def meter(db, settings, at, load):
     store_site(db, combine(settings, {system.id: reading}))
 
 
+def test_arrival_gps_survives_plug_in_and_continuous_connection(db, settings):
+    now, car = setup(db, settings, plugged=False, charging=False, at_home=True)
+    db.execute('DELETE FROM overrides')
+    read(db, car, now, at_home=None)
+    assert home_charging.status(db, car, now)['confirmed']
+    at = now+timedelta(days=2)
+    read(db, car, at, charging=False, at_home=False)
+    assert home_charging.status(db, car, at)['confirmed']
+    read(db, car, at+timedelta(minutes=1), plugged=False, charging=False)
+    read(db, car, at+timedelta(minutes=2), at_home=None)
+    assert not home_charging.status(db, car, at+timedelta(minutes=2))['confirmed']
+
+
+def test_unknown_plug_polls_do_not_keep_old_home_evidence_fresh(db, settings):
+    now, car = setup(db, settings, at_home=True)
+    db.execute('DELETE FROM overrides')
+    read(db, car, now+timedelta(minutes=25), plugged=None, charging=None, at_home=None)
+    assert home_charging.status(db, car, now+timedelta(minutes=25))['source'] == 'stale'
+
+
+def test_pre_departure_gps_cannot_confirm_new_connection(db, settings):
+    now, car = setup(db, settings, at_home=True)
+    db.execute('DELETE FROM overrides')
+    read(db, car, now, plugged=False, charging=False)
+    store_vehicle(db, car.id, car.plugin, VehicleReading(now+timedelta(minutes=1), False,
+                  soc=60, charging=True, plugged_in=True, at_home=True,
+                  home_source='gps', home_seen_at=now-timedelta(minutes=5)))
+    assert not home_charging.status(db, car, now+timedelta(minutes=1))['confirmed']
+
+
 def test_active_plan_assumes_home_and_negative_gps_does_not_exclude_it(db, settings):
     now, car = setup(db, settings, at_home=False)
     assert home_charging.status(db, car, now)['source'] == 'plan_assumption'

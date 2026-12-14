@@ -170,9 +170,13 @@ class Devices:
                         raise ValueError('vehicle state of charge out of range')
                     previous = self.db.latest_vehicle(spec.id)
                     store_vehicle(self.db, spec.id, spec.plugin, reading)
-                    if previous is None or (stamp(reading.ts) > previous['ts'] and any(
+                    threshold_crossed = (previous is not None and reading.soc is not None
+                                         and (previous['soc'] is None or
+                                              (reading.soc <= spec.forecast_charge_below_pct) !=
+                                              (previous['soc'] <= spec.forecast_charge_below_pct)))
+                    if previous is None or (stamp(reading.ts) > previous['ts'] and (threshold_crossed or any(
                             getattr(reading, key) is not None and getattr(reading, key) != previous[key]
-                            for key in ('charging', 'plugged_in', 'at_home'))):
+                            for key in ('charging', 'plugged_in', 'at_home')))):
                         changed = True
                 self._mark(target, True)
             except Exception as error:

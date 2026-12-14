@@ -97,6 +97,9 @@ def policy(db, settings, now):
     overrides = db.rows('SELECT id, kind, data, starts, expires FROM overrides WHERE cancelled_at IS NULL '
                         'AND starts<=? AND expires>? ORDER BY id', (stamp(now), stamp(now)))
     for override in overrides:
+        if override['kind'] == 'ev_free_only':
+            data = decode(override['data'])
+            override['data'] = {key:data[key] for key in ('vehicle_id','cancel_requested') if key in data}
         if override['kind'] == 'ev_charge_now':
             data = decode(override['data'])
             # Poll/command evidence is not an owner change to the energy plan.

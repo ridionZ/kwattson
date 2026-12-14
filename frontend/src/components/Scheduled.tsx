@@ -78,6 +78,11 @@ export function describe(holidays: Holiday[], overrides: Override[], vehicles: {
           estimate: !state ? estimate : undefined, target: o.data.target_pct, deadline: o.expires });
         break;
       }
+      case 'ev_free_only':
+        items.push({...base, Icon:EvStationRounded, title:`${car(o.data?.vehicle_id)} · free charging only`,
+          detail:`${until} · solar, available home battery and 0¢ grid power`, noun:'the free-only restriction', battery:false,
+          cancelDetail:'Normal charging will resume if this restriction paused the car. Keep kWattson online.'});
+        break;
       case 'ev_charge_planned':
         items.push({ ...base, Icon: EvStationRounded, title: `${car(o.data?.vehicle_id)} planned charge`,
           detail: `${f.dateTime(o.starts)} to ${f.dateTime(o.expires)}`, active: false,

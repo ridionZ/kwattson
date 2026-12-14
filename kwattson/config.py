@@ -132,6 +132,8 @@ class Vehicle(Strict):
     capacity_kwh: float = Field(gt=5, le=250)
     capacity_confirmed: bool = False
     target_pct: float = Field(80, ge=20, le=100)
+    forecast_charge_below_pct: float = Field(50, ge=0, le=100,
+        description='Assume a routine charge only at or below this reported battery percentage. Observed charging and explicit plans take precedence.')
     manual_soc: float | None = Field(None, ge=0, le=100)
     charger_kw: float = Field(2.2, ge=0.5, le=22)
     charger_efficiency: float = Field(0.88, ge=0.6, le=0.99)

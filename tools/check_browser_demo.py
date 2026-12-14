@@ -50,6 +50,14 @@ with serve_build() as BASE, sync_playwright() as pw:
    page.get_by_role('button',name='Start charging',exact=True).click()
    page.get_by_role('dialog').last.get_by_role('button',name='Start charging',exact=True).click()
    page.get_by_role('button',name='Stop charging',exact=True).wait_for()
+   page.get_by_role('button',name='Free charging only',exact=False).click()
+   page.get_by_role('dialog').last.get_by_role('button',name='Enable for 24 hours',exact=True).click()
+   page.get_by_role('button',name='Return to normal charging',exact=True).wait_for()
+   page.screenshot(path=str(ROOT/f'free-only-{width}-{scheme}.png'),full_page=True)
+   saved_policy=json.loads(page.evaluate("localStorage.getItem('kwattson-public-demo-v1')"))['freeDay']
+   assert saved_policy['expires']
+   page.get_by_role('button',name='Return to normal charging',exact=True).click()
+   page.get_by_role('button',name='Free charging only',exact=False).wait_for()
    page.get_by_role('button',name='Stop charging',exact=True).click()
    page.get_by_role('button',name='Start charging',exact=True).wait_for()
    page.get_by_role('button',name='Plan charging',exact=True).click()
@@ -73,7 +81,7 @@ with serve_build() as BASE, sync_playwright() as pw:
     page.wait_for_timeout(350)
     assert not errors, errors
     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),route
-    if route in ('overview','plan','settings/home'):
+    if route in ('overview','plan','settings/home','settings/vehicles'):
      page.screenshot(path=str(ROOT/f'public-demo-{route.replace("/","-")}-{width}-{scheme}.png'),full_page=True)
    assert not page.locator('input[type=password]').count(),'No real account credentials in demo'
    page.goto(BASE+'#/overview');page.get_by_role('heading',name='Overview',exact=True).wait_for()

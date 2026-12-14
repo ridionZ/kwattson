@@ -208,13 +208,14 @@ def test_foxess_maps_cumulative_energy_without_altering_instantaneous_power():
     assert parsed.extra['energy_counters_kwh'] == {'load_kwh': 5234.1, 'import_kwh': 400}
 
 
-@pytest.mark.parametrize('offset,age,fix,expected', [(0, 0, 3, True), (.1, 0, 3, None), (0, 900, 3, None), (0, 0, 0, None)])
-def test_mg_location_only_confirms_home_and_never_records_coordinates(monkeypatch, offset, age, fix, expected):
+@pytest.mark.parametrize('milliseconds', [False, True])
+@pytest.mark.parametrize('offset,age,fix,expected', [(0, 0, 3, True), (.1, 0, 3, None), (0, 900, 3, None), (0, -300, 3, None), (0, 0, 0, None)])
+def test_mg_location_only_confirms_home_and_never_records_coordinates(monkeypatch, offset, age, fix, expected, milliseconds):
     pytest.importorskip('saic_ismart_client_ng')
     context = SimpleNamespace(home_coordinates=lambda: (-27.47, 153.03), record_raw=Mock())
     plugin = MGiSmart(context, MGConfig(), None)
     point = SimpleNamespace(latitude=int((-27.47 + offset) * 1_000_000), longitude=153030000)
-    gps = SimpleNamespace(gpsStatus=fix, timeStamp=utcnow().timestamp() - age, wayPoint=SimpleNamespace(position=point))
+    gps = SimpleNamespace(gpsStatus=fix, timeStamp=(utcnow().timestamp() - age) * (1000 if milliseconds else 1), wayPoint=SimpleNamespace(position=point))
     plugin._vehicle_call = AsyncMock(return_value=SimpleNamespace(gpsPosition=gps))
     at_home, observed = asyncio.run(plugin._home_presence())
     assert at_home is expected

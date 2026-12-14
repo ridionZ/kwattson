@@ -71,24 +71,24 @@ export function buildEnergyModel(st: EnergyStatus | null | undefined, now: numbe
     live: siteLive && load !== null, status: vehicles.length ? 'Total including EV' : 'Household demand' });
   for (const v of vehicles) {
     const r = v.reading;
-    // Some vendors (including MG) report state without a device timestamp. Their
-    // receipt-dated state is useful to display, but cannot verify live power flow.
+    // MG supplies receipt-dated charging state. Independent home confirmation
+    // establishes direction without inventing a device timestamp or power.
     const fresh = recentReading(r, now, 25) && v.poll?.ok !== false;
     const verified = freshReading(r, now, 25);
     const charging = r?.charging === 1 || r?.charging === true;
     const confirmed = v.home_charging?.confirmed === true;
     const estimated = v.home_charging?.source === 'plan_assumption';
     const power = finitePower(r?.charge_kw);
-    const live = siteLive && fresh && verified && charging && confirmed && !estimated && r?.at_home !== 0 && r?.at_home !== false && power !== null;
-    const state = r?.at_home === 0 || r?.at_home === false ? 'Away'
-      : estimated ? 'Home charging estimated' : charging ? confirmed ? power === null ? 'Charging · power unknown' : 'Charging at home' : 'Charging · location unconfirmed'
+    const live = siteLive && fresh && charging && confirmed && !estimated && (power === null || power > .01);
+    const state = v.home_charging?.source === 'power_mismatch' ? charging ? 'Charging away from home' : 'Home charging unconfirmed'
+      : charging ? confirmed ? estimated ? 'Home charging assumed' : power === null ? 'Charging at home · power unknown' : 'Charging at home' : 'Charging · home unconfirmed'
       : r?.plugged_in === 1 || r?.plugged_in === true ? 'Plugged in'
       : r?.charging == null && r?.plugged_in == null ? 'Charge state unknown' : 'Not charging';
     nodes.push({ id: `ev:${v.id}`, kind: 'ev', name: v.name ?? 'EV', power: fresh ? power : null, injection: null,
       live, device: v, soc: percent(r?.soc),
       status: !r ? 'Reading unavailable' : v.poll?.ok === false ? 'Connection needs attention'
         : !fresh ? 'Reading out of date' : `${state}${verified ? '' : ' · reported'}`,
-      note: fresh && !verified ? 'Reported by vehicle; device timestamp unavailable. Live power flow is not verified.' : undefined });
+      note: fresh && !verified ? 'Charging state and power are vehicle-reported; device timestamp unavailable. Animation shows direction only when home charging is confirmed.' : undefined });
   }
   const primary = nodes.filter(n => n.kind !== 'ev');
   // Missing readings must not disappear inside the backend's aggregate sums.
@@ -98,18 +98,18 @@ export function buildEnergyModel(st: EnergyStatus | null | undefined, now: numbe
   const supply = primary.reduce((sum, n) => sum + Math.max(0, n.injection ?? 0), 0);
   const mismatch = balance !== null && Math.abs(balance) > Math.max(.2, supply * .08);
   const live = siteLive && !incomplete && !mismatch && primary.every(n => n.live);
-  // Aggregate EV is a cap, not a per-car allocation. Never scale or divide it.
+  // The aggregate EV estimate can lag vehicle polling; it is not a separate
+  // meter. Compare reported car power with total home demand instead.
   const evs = nodes.filter(n => n.kind === 'ev' && n.live);
   const evTotal = evs.reduce((sum, n) => sum + (n.power ?? 0), 0);
-  const evCap = finitePower(site?.ev_kw);
-  if (evCap === null || evTotal > evCap + .05 || load === null || evTotal > load + .05 || !!site?.ev_estimated) evs.forEach(n => { n.live = false; });
+  if (load === null || load <= .01 || evTotal > load + Math.max(.3, evTotal * .2)) evs.forEach(n => { n.live = false; });
   return { nodes, live, balance, message: !site ? 'Waiting for readings' : !siteLive ? 'Readings unavailable or out of date'
     : incomplete || primary.some(n => !n.live) ? 'Some readings unavailable · flows paused'
     : mismatch ? 'Readings do not balance · flows paused' : balance !== null && Math.abs(balance) > .01 ? 'Approximate net flows' : 'Live net flows' };
 }
 export interface Point { x: number; y: number }
 export interface NodeBox { x: number; y: number; w: number; h: number }
-export interface FlowSegment { id: string; points: Point[]; power: number; kind: EnergyKind | 'bus'; sources: Source[]; active: boolean }
+export interface FlowSegment { id: string; points: Point[]; power: number | null; kind: EnergyKind | 'bus'; sources: Source[]; active: boolean }
 export interface EnergyGeometry { width: number; height: number; boxes: Record<string, NodeBox>; segments: FlowSegment[]; busX: number }
 /** Pixel geometry matches the HTML overlay; no SVG scaling changes dash spacing. */
 export function buildEnergyGeometry(model: EnergyModel, width = 640): EnergyGeometry {
@@ -129,8 +129,8 @@ export function buildEnergyGeometry(model: EnergyModel, width = 640): EnergyGeom
   const segments: FlowSegment[] = [];
   const p = (x: number, y: number): Point => ({ x, y });
   function add(id: string, points: Point[], signed: number | null, kind: FlowSegment['kind'], valid = true) {
-    segments.push({ id, points: (signed ?? 0) < 0 ? [...points].reverse() : points, power: Math.abs(signed ?? 0), kind,
-      sources: [], active: model.live && valid && signed !== null && Math.abs(signed) > .01 });
+    segments.push({ id, points: (signed ?? 0) < 0 ? [...points].reverse() : points, power: signed === null ? null : Math.abs(signed), kind,
+      sources: [], active: model.live && valid && (signed === null ? kind === 'ev' : Math.abs(signed) > .01) });
   }
   const taps: { id: string; y: number; injection: number }[] = [];
   sources.forEach(n => {
@@ -174,12 +174,12 @@ export function buildEnergyGeometry(model: EnergyModel, width = 640): EnergyGeom
     const evX = hb.x - hb.w / 2 - 8;
     const startY = hb.y + hb.h / 2;
     // One outlet and trunk; each branch is a subset of the inclusive home load.
-    const total = cars.reduce((sum, n) => sum + (n.live ? n.power ?? 0 : 0), 0);
+    const total = cars.some(n => n.live && n.power === null) ? null : cars.reduce((sum, n) => sum + (n.live ? n.power ?? 0 : 0), 0);
     add('ev:outlet', [p(hb.x, startY), p(hb.x, startY + 4), p(evX, startY + 4)], total, 'ev');
     let previousY = startY + 4;
     cars.forEach((n, i) => {
       const b = boxes[n.id], tapY = b.y - b.h / 2 - 10;
-      const remaining = cars.slice(i).reduce((sum, car) => sum + (car.live ? car.power ?? 0 : 0), 0);
+      const remaining = cars.slice(i).some(n => n.live && n.power === null) ? null : cars.slice(i).reduce((sum, car) => sum + (car.live ? car.power ?? 0 : 0), 0);
       add(`ev:bus:${n.id}`, [p(evX, previousY), p(evX, tapY)], remaining, 'ev');
       add(`ev:${n.id}`, [p(evX, tapY), p(b.x, tapY), p(b.x, b.y - b.h / 2)], n.power, 'ev', n.live);
       previousY = tapY;

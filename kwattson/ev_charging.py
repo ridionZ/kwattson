@@ -201,7 +201,8 @@ async def monitor(db: Database, settings: Settings, devices, notify, now: dateti
                       or not any(s['id'] == owned.get('session_id') and not s['data'].get('state') for s in active)):
             await vehicle_timer.clear(db, vehicle, devices.vehicle(settings, vehicle.id), notify, now, 'Charging plan ended')
     if not active:
-        return changed
+        from . import ev_policy
+        return await ev_policy.monitor(db, settings, devices, notify, now) or changed
     seen = set()
     away_all = db.one('SELECT 1 FROM holidays WHERE ev_away AND start<=? AND end>?', (stamp(now), stamp(now)))
     away_vehicles = {decode(r['data']).get('vehicle_id') for r in db.rows(
@@ -312,4 +313,5 @@ async def monitor(db: Database, settings: Settings, devices, notify, now: dateti
             db.execute('UPDATE overrides SET data=? WHERE id=?', (encode(data), session['id']))
             notify.emit('ev_charge_session', {'vehicle': v.name, 'reason': message}, key=f'ev-session:{session["id"]}', now=now)
             changed = True
-    return changed
+    from . import ev_policy
+    return await ev_policy.monitor(db, settings, devices, notify, now) or changed

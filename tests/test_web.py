@@ -37,6 +37,28 @@ def test_security_headers(client):
     assert 'nonce="' in r.text and '__CSP_NONCE__' not in r.text
 
 
+def test_free_day_api_requires_worker_csrf_permission_and_keeps_deadline(client):
+    from kwattson.config import Vehicle
+    headers = login(client)
+    db = client.app.state.db
+    settings = db.settings()
+    settings.vehicles = [Vehicle(id='car', name='Car', plugin='mg_ismart', capacity_kwh=50,
+                                plugin_config={'allow_charge_schedule': True})]
+    db.save_settings(settings)
+    path = '/api/vehicles/car/charging-policy'
+    assert client.post(path, json={'mode':'free_only'}, headers=headers).status_code == 409
+    client.app.state.runtime.worker = True
+    assert client.post(path, json={'mode':'free_only'}).status_code == 403
+    first = client.post(path, json={'mode':'free_only'}, headers=headers)
+    assert first.status_code == 200, first.text
+    again = client.post(path, json={'mode':'free_only'}, headers=headers)
+    assert again.json()['expires'] == first.json()['expires']
+    assert client.get('/api/status').json()['vehicles'][0]['charging_policy']['mode'] == 'free_only'
+    assert db.one('SELECT COUNT(*) AS n FROM commands')['n'] == 0
+    assert client.post(path, json={'mode':'unrestricted'}, headers=headers).json()['ending']
+    assert client.post(path, json={'mode':'bad'}, headers=headers).status_code == 422
+
+
 def test_wrong_host_rejected(client):
     assert client.get('/api/auth/status', headers={'host': 'evil.example'}).status_code == 400
 

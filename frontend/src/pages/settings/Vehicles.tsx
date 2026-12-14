@@ -162,7 +162,7 @@ function VehicleWizard({ editId, onClose }: { editId?: string; onClose: () => vo
   const taken = new Set((doc.settings.vehicles as any[]).map((v) => v.id));
   const [step, setStep] = useState(editId ? 1 : 0);
   const [v, setV] = useState<any>(() => existing ? { ...clone(existing), _cap: str(existing.capacity_kwh), _target: str(existing.target_pct), _reminder: str(existing.reminder_soc_pct ?? 50), _charger: str(existing.charger_kw), _km: str(existing.km_per_week), _eff: str(existing.kwh_per_100km), _soc: str(existing.manual_soc) } : {
-    id: '', name: '', plugin: '', plugin_config: {}, enabled: true, capacity_confirmed: false, charger_efficiency: 0.88,
+    id: '', name: '', plugin: '', plugin_config: {}, enabled: true, capacity_confirmed: false, charger_efficiency: 0.88, forecast_charge_below_pct:50,
     schedule: { days: [0, 1, 2, 3, 4], start_hour: 18 }, _cap: '', _target: '80', _reminder: '50', _charger: '', _km: '250', _eff: '15', _soc: '',
   });
   const [weekdayKm, setWeekdayKm] = useState<(string | null)[]>(() =>
@@ -210,6 +210,7 @@ function VehicleWizard({ editId, onClose }: { editId?: string; onClose: () => vo
       if (!(n(v._cap) > 5 && n(v._cap) <= 250)) return 'Battery size must be between 5 and 250 kWh.';
       if (!(n(v._target) >= 20 && n(v._target) <= 100)) return 'Target must be between 20 and 100%.';
       if (v._reminder === '' || !(n(v._reminder) >= 0 && n(v._reminder) <= 100)) return 'Charge reminder level must be between 0 and 100%.';
+      if (!(n(v.forecast_charge_below_pct ?? 50) >= 0 && n(v.forecast_charge_below_pct ?? 50) <= 100)) return 'Routine charging threshold must be between 0 and 100%.';
       if (!(n(v._charger) >= 0.5 && n(v._charger) <= 22)) return 'Charger power must be between 0.5 and 22 kW.';
       if (!(n(v._km) >= 0 && n(v._km) <= 5000)) return 'Driving must be between 0 and 5,000 km per week.';
       if (!(n(v._eff) >= 5 && n(v._eff) <= 60)) return 'Efficiency must be between 5 and 60 kWh per 100 km.';
@@ -324,6 +325,7 @@ function VehicleWizard({ editId, onClose }: { editId?: string; onClose: () => vo
         <Num label="Battery size" unit="kWh" value={v._cap} onChange={(x) => set({ _cap: x })} required help="Usable capacity from the car’s specs." />
         <Num label="Charge to" unit="%" value={v._target} onChange={(x) => set({ _target: x })} help="The level you usually charge to. Many cars recommend 80% for daily use." />
         <Num label="Charge reminder level" unit="%" value={v._reminder} onChange={(x) => set({ _reminder: x })} help="Suggest a charge when the battery is at this level or expected to reach it soon." />
+        <Num label="Assume routine charging up to" unit="%" value={v.forecast_charge_below_pct ?? 50} onChange={x => set({forecast_charge_below_pct:x})} help="Above this battery level, no routine charge is assumed. Plugging in and charging, or an explicit plan, updates the forecast regardless of this threshold." />
         <Num label="Charger power" unit="kW" value={v._charger} onChange={(x) => set({ _charger: x })} help="2.2–2.4 kW for a wall socket, about 7 kW for a single-phase wall charger." />
         <Num label="Driving" unit="km/week" value={v._km} onChange={(x) => set({ _km: x })} />
         <Num label="Efficiency" unit="kWh/100 km" value={v._eff} onChange={(x) => set({ _eff: x })} help="Most small EVs use 13–17 kWh per 100 km." />

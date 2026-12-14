@@ -39,7 +39,7 @@ export/house/charge/discharge kWh. No intraday detail.
 **exclusions** (`start`, `end`, `reason`): never train on these periods (empty by default; add
 fault weeks or other unrepresentative periods). **holidays** (`name`, `start`, `end`, `load_factor` NULL = use base load,
 `ev_away`). **annotations** (`kind`: note/guests/appliance/outage/maintenance/exclude, `text`).
-**overrides** (`kind`: hold, no_battery_export, reserve, ev_charge_now, ev_charge_planned, ev_away; `data` JSON e.g.
+**overrides** (`kind`: hold, no_battery_export, reserve, ev_charge_now, ev_charge_planned, ev_free_only, ev_away; `data` JSON e.g.
 `{"pct": 60}`; `starts`, `expires`, `cancelled_at`). EV charging overrides can store a
 `vehicle_id`, `target_pct`, `starting_soc`, `stop_at_limit`, and the observed stop state and
 request timestamp. Ready-by plans also record the `charge_mode`, permitted `grid_rates`, estimated
@@ -138,3 +138,12 @@ configuration is encrypted in `secrets` as `channel:<id>`), **deliveries** (stat
 **users** (`username`, `role` admin/member/viewer, `last_login`, optional encrypted TOTP seed),
 **sessions** (hashed tokens), **api_tokens** (hashed), **rate_limits**, **secrets**
 (Fernet-encrypted), **audit** (who did what; no secret values).
+
+Vehicle settings include `forecast_charge_below_pct` (0?100, default 50): routine EV load is
+assumed only at or below this SOC; observed charging and explicit plans take precedence.
+`ev_free_only` overrides last 24 hours and store `vehicle_id`, controller state/reason,
+`paused_by_policy`, connection identity, bounded command attempts and surplus hysteresis in `data`.
+`cancel_requested` restores only a pause owned by this restriction before cancellation completes.
+The API reports `charging_policy` separately from physical charging state. No SQL schema changed.
+`meta.vehicle_home.arrival` retains only positive source/time, never coordinates;
+`plug_seen_at` tracks explicit plug/charging evidence independently of general polling freshness.

@@ -23,6 +23,7 @@ let charging = saved.charging === true;
 let vehicleSoc = typeof saved.vehicleSoc === 'number' ? saved.vehicleSoc : 58;
 let manual: Doc | null = saved.manual ?? null;
 let overrides: Doc[] = saved.overrides ?? [];
+let freeDay: Doc | null = saved.freeDay ?? null;
 let holidays: Doc[] = saved.holidays ?? [];
 let notes: Doc[] = saved.notes ?? [];
 let exclusions: Doc[] = saved.exclusions ?? [];
@@ -34,7 +35,7 @@ let chargeUpdated = sessionStart;
 const historyOffset = sessionStart - Date.parse(snapshot.generated_at);
 
 function persist() {
-  try { localStorage.setItem(KEY, JSON.stringify({ settings, charging, vehicleSoc, manual, overrides, holidays, notes, exclusions, seen })); }
+  try { localStorage.setItem(KEY, JSON.stringify({ settings, charging, vehicleSoc, manual, overrides, freeDay, holidays, notes, exclusions, seen })); }
   catch { /* The demo also works when browser storage is disabled. */ }
 }
 function local(at: number) {
@@ -146,6 +147,7 @@ function status() {
     poll:{ok:true,at:iso(now)},reading:{...st.site,pv_kw:st.site.solar_kw},export_floor_pct:s.battery.reserve_pct,
     manual_charge_limit_kw:s.battery.charge_kw,manual_export_limit_kw:s.battery.discharge_kw,manual_mode:manual}));
   st.vehicles = settings.vehicles.map((v: Doc) => ({...clone(v),reading:r,can_stop_charging:true,can_schedule_charging:true,poll:{ok:true,at:iso(now)},
+    charging_policy:freeDay && Date.parse(freeDay.expires)>now ? {...freeDay,mode:'free_only',state:'simulated',reason:'Illustrative restriction only; the public demo does not enforce real energy controls.'} : {mode:'unrestricted'},
     home_charging:{confirmed:true,source:'simulated',reason:'Simulated car plugged in at the sample house.'},
     climate_supported:true,can_control_climate:true,climate:{reading:{ts:iso(now),time_verified:true,parked:true,mode:climate?'on':'off',interior_c:24}}}));
   st.site.stored_kwh = first.initial_soc / 100 * settings.systems[0].battery.capacity_kwh;
@@ -236,7 +238,12 @@ export function demoApi(path: string, method = 'GET', body?: unknown): any {
   else if (/^\/api\/systems\/[^/]+\/mode$/.test(p)) {
     manual=b.mode==='automatic'?null:{mode:b.mode,start:iso(Date.now()),end:iso(instant(b.end_at)),power_kw:b.power_kw,target_soc:b.target_pct,confirmed:true};
     result={control:{executed:true}};
-  } else if (/^\/api\/vehicles\/[^/]+\/charge$/.test(p)) {carReading(Date.now());charging=b.action==='start';overrides=[];}
+  } else if (/^\/api\/vehicles\/[^/]+\/charge$/.test(p)) {carReading(Date.now());charging=b.action==='start';overrides=[];freeDay=null;}
+  else if (/^\/api\/vehicles\/[^/]+\/charging-policy$/.test(p)) {
+    if(b.mode==='free_only') {if(!freeDay || Date.parse(freeDay.expires)<=Date.now()) freeDay={expires:iso(Date.now()+24*HOUR)};overrides=[];}
+    else freeDay=null;
+    result=freeDay ? {...freeDay,mode:'free_only'} : {mode:'unrestricted'};
+  }
   else if (/^\/api\/vehicles\/[^/]+\/climate$/.test(p)) climate=b.action==='start';
   else if (/^\/api\/vehicles\/[^/]+\/(refresh|climate\/refresh|home-verification)$/.test(p)) result={ok:true};
   else if (p==='/api/notifications/seen') seen=true;

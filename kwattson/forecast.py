@@ -44,9 +44,9 @@ from .weather import freshness_hours
 from .db import Database, decode, encode
 from .ingest import select_intervals, solar_limited
 
-LOAD_VERSION = 'profile-temperature-v10'
+LOAD_VERSION = 'profile-temperature-v11'
 SOLAR_VERSION = 'hourly-ratio-v5'
-VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v6'
+VERSION = f'{LOAD_VERSION}+{SOLAR_VERSION}+ev-session-v7'
 WEATHER_PREFERRED_HOURS = 6
 WEATHER_MAX_HOURS = 24
 COLD_START_SHAPE = [.45, .35, .3, .3, .3, .35, .75, 1.15, .85, .65, .55, .6, .65, .65, .65, .7, .9, 1.25, 1.6, 1.5, 1.1, .85, .65, .5]
@@ -293,6 +293,7 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
         fresh = (latest and latest['plugin'] == vehicle.plugin
                  and timedelta(0) <= now - datetime.fromisoformat(latest['ts']) < timedelta(hours=6))
         soc = latest['soc'] if fresh and latest['soc'] is not None else vehicle.manual_soc
+        initial_soc = soc
         from . import home_charging
         home = home_charging.status(db, vehicle, now)
         away_now = home['source'] == 'power_mismatch'
@@ -303,6 +304,10 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
         charging = possible and home['confirmed']
         mine = [o for o in overrides if o['data'].get('vehicle_id') in (None, vehicle.id)]
         session = max((o for o in mine if o['kind'] == 'ev_charge_now'), key=lambda o: o.get('id', 0), default=None)
+        policy = max((o for o in mine if o['kind'] == 'ev_free_only'), key=lambda o:o.get('id',0), default=None)
+        if policy:
+            from .ev_policy import forecast_session
+            session = forecast_session(db, settings, vehicle, now, policy)
         force = bool(session and session['data'].get('state') not in ('finished', 'confirmed') and not away_now)
         rate = charge_rate(db, vehicle, now)[0]
         saved = [o for o in mine if o['kind'] == 'ev_charge_planned']
@@ -315,9 +320,12 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
         away_until = max((o['expires'] for o in mine if o['kind'] == 'ev_away'), default=None)
         need = lambda: max(0.0, (vehicle.target_pct - soc) / 100 * vehicle.capacity_kwh / vehicle.charger_efficiency) if soc is not None else None
         per_session = vehicle.km_per_week * vehicle.kwh_per_100km / 100 / vehicle.charger_efficiency / max(1, len(vehicle.schedule.days))
-        remaining = (need() or per_session) if charging else 0.0
+        remaining = (max(0, (100 - soc) / 100 * vehicle.capacity_kwh / vehicle.charger_efficiency)
+                     if soc is not None else per_session) if charging else 0.0
         first_session = True
         started = set(booked_days)
+        if charging:
+            started.add(now.astimezone(zone).date())
         windows = None
         if session:
             start = datetime.fromisoformat(session['starts'])
@@ -355,7 +363,8 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
                 remaining = 0.0
                 force = False
             if (not session_slot and not remaining and local.weekday() in vehicle.schedule.days and local.hour == vehicle.schedule.start_hour
-                    and day not in started and not away):
+                    and day not in started and not away
+                    and (soc is None or soc <= vehicle.forecast_charge_below_pct)):
                 started.add(day)
                 gap = need() if first_session else None
                 remaining = gap if gap is not None else per_session
@@ -381,11 +390,13 @@ def ev_plan(db: Database, settings: Settings, now: datetime, slots: list[tuple[d
                 remaining -= energy
             # Two plans for the same car describe the same load if their intervals overlap.
             total[i] += max(energy, booked_hours * rate)
+            if soc is not None:
+                soc = min(100, soc + max(energy, booked_hours * rate) * vehicle.charger_efficiency / vehicle.capacity_kwh * 100)
             # Routine charging habits predict demand; owner-requested sessions
             # additionally protect their selected charging time from battery sales.
             explicit = energy if session_slot and force else 0.0
             planned[i] += max(explicit, booked_hours * rate)
-        info[vehicle.id] = dict(soc=soc, soc_source='live' if fresh and latest['soc'] is not None else 'manual' if soc is not None else 'unknown',
+        info[vehicle.id] = dict(soc=initial_soc, soc_source='live' if fresh and latest['soc'] is not None else 'manual' if initial_soc is not None else 'unknown',
                                 charging=charging, possibly_charging=possible, forced=bool(session), per_session_kwh=round(per_session, 2),
                                 planned_charges=[o['id'] for o in saved])
     return total, planned, info

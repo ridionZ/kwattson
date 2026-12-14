@@ -205,7 +205,8 @@ class MGiSmart(VehiclePlugin):
                 gps = response.gpsPosition
                 point = gps.wayPoint.position if gps and gps.wayPoint else None
                 if gps and gps.gpsStatus in (2, 3) and point and gps.timeStamp:
-                    observed = datetime.fromtimestamp(gps.timeStamp, timezone.utc)
+                    timestamp = gps.timeStamp / 1000 if gps.timeStamp > 10_000_000_000 else gps.timeStamp
+                    observed = datetime.fromtimestamp(timestamp, timezone.utc)
                     if 0 <= time.time() - observed.timestamp() <= 600 and point.latitude is not None and point.longitude is not None:
                         lat, lon = point.latitude / 1_000_000, point.longitude / 1_000_000
                         if -90 <= lat <= 90 and -180 <= lon <= 180:

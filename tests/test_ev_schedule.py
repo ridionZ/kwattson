@@ -196,7 +196,7 @@ def test_routine_ev_expectation_is_not_an_explicit_charge(db, settings):
     car.schedule.days = [NOW.astimezone(ZONE).weekday()]
     car.schedule.start_hour = NOW.astimezone(ZONE).hour
     settings.vehicles = [car]
-    reading(db, NOW, 83.2, False, plugged=False)
+    reading(db, NOW, 45, False, plugged=False)
     slots = [(NOW + timedelta(minutes=30*i), .5) for i in range(4)]
     energy, planned, evidence = forecast.ev_plan(db, settings, NOW, slots, [], [])
     assert sum(energy) > 0, 'Keep expected household energy demand in the forecast'

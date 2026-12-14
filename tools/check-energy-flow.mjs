@@ -39,10 +39,7 @@ for(const change of [
 for(const change of [
  s=>{s.vehicles[0].home_charging.confirmed=false},
  s=>{s.vehicles[0].home_charging.source='plan_assumption'},
- s=>{s.vehicles[0].reading.charge_kw=null},
- s=>{s.vehicles[0].reading.at_home=0},
  s=>{s.vehicles[0].reading.ts='2020-01-01T00:00:00Z'},
- s=>{s.vehicles[0].reading.time_verified=0},
 ]){const s=status({ev:2});change(s);assert.equal(buildEnergyModel(s,now).nodes.find(n=>n.kind==='ev').live,false,'Unverified EV charging does not animate at home');}
 const mg = status({ev:2});
 mg.vehicles[0].poll = {ok:true};
@@ -51,7 +48,22 @@ let car = buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev');
 assert.equal(car.status,'Charging at home · reported','A successful receipt-dated MG reply remains visible');
 assert.equal(car.power,2);
 assert.equal(car.soc,50);
-assert.equal(car.live,false,'Receipt freshness alone cannot animate measured EV flow');
+assert.equal(car.live,true,'A fresh reported charge with independent home confirmation animates direction');
+mg.vehicles[0].reading.at_home=0;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').live,true,'Negative GPS cannot negate a confirmed connected session');
+mg.site.ev_kw=0;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').live,true,'Lagging derived EV aggregate cannot freeze confirmed charging');
+mg.vehicles[0].reading.charge_kw=null;
+let unknown=buildEnergyModel(mg,now);
+assert.equal(unknown.nodes.find(n=>n.kind==='ev').live,true);
+let arrow=buildEnergyGeometry(unknown).segments.find(s=>s.id==='ev:ev:car');
+assert.equal(arrow.active,true);assert.equal(arrow.power,null,'Direction does not invent watts');
+mg.vehicles[0].reading.charge_kw=0;
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').live,false,'An explicit zero does not animate');
+mg.vehicles[0].reading.charge_kw=2;
+mg.vehicles[0].home_charging={confirmed:false,source:'power_mismatch'};
+assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').live,false);
+mg.vehicles[0].home_charging={confirmed:true,source:'gps'};
 mg.vehicles[0].reading.charging=0; mg.vehicles[0].reading.plugged_in=1;
 assert.equal(buildEnergyModel(mg,now).nodes.find(n=>n.kind==='ev').status,'Plugged in · reported');
 mg.vehicles[0].poll.ok=false;

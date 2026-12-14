@@ -13,7 +13,7 @@ PROBES = 'home_charge_probes'
 
 
 def active_plan(db, vehicle_id, now):
-    rows = db.rows("SELECT id,data FROM overrides WHERE kind='ev_charge_now' AND cancelled_at IS NULL AND starts<=? AND expires>? ORDER BY id DESC",
+    rows = db.rows("SELECT id,data FROM overrides WHERE kind IN ('ev_charge_now','ev_free_only') AND cancelled_at IS NULL AND starts<=? AND expires>? ORDER BY id DESC",
                    (stamp(now), stamp(now - timedelta(minutes=30))))
     return next(({'id': row['id'], **decode(row['data'])} for row in rows
                  if decode(row['data']).get('vehicle_id') == vehicle_id
@@ -40,21 +40,35 @@ def observe_vehicle(db, vehicle_id, plugin, reading):
         record = dict(connection=uuid4().hex, needs_verification=bool(old.get('charged_plan') and plan and old['charged_plan'] == plan['id']))
         if old.get('disconnected_at'):
             record['disconnected_at'] = old['disconnected_at']
+        arrival = old.get('arrival')
+        if arrival and timedelta(0) <= now - datetime.fromisoformat(arrival['at']) <= timedelta(minutes=10):
+            record['positive'] = arrival
+            record['needs_verification'] = False
     if reading.plugged_in is False:
-        record.update(disconnected_at=stamp(now), needs_verification=False)
+        if old.get('plugged') is True:
+            record['disconnected_at'] = stamp(now)
+            record.pop('arrival', None)
+        record['needs_verification'] = False
         record.pop('positive', None)
     positive_at = reading.home_seen_at or now
-    if reading.at_home is True and stamp(positive_at) >= old.get('disconnected_at', '') and not record.get('rejected'):
-        record['positive'] = dict(source=reading.home_source or 'vehicle', at=stamp(positive_at))
+    if reading.at_home is True and stamp(positive_at) >= record.get('disconnected_at', '') and not record.get('rejected'):
+        record['arrival'] = dict(source=reading.home_source or 'vehicle', at=stamp(positive_at))
+        if reading.plugged_in is not False:
+            record['positive'] = record['arrival']
         record['needs_verification'] = False
     # A negative location can be a stale/poor GPS fix. It never excludes home.
     if reading.charging is True and old.get('charging') is not True:
         record['charging_since'] = stamp(now)
     if reading.charging is True and plan:
         record['charged_plan'] = plan['id']
+    record.setdefault('plug_seen_at', old.get('seen_at', stamp(now)))
+    if reading.plugged_in is not None or reading.charging is True:
+        record['plug_seen_at'] = stamp(now)
     record.update(plugin=plugin, plugged=reading.plugged_in if reading.plugged_in is not None else old.get('plugged'),
                   charging=reading.charging, seen_at=stamp(now), session=session,
                   wall_kw=reading.charge_kw, battery_kw=reading.battery_charge_kw)
+    if reading.charging is True and reading.plugged_in is None:
+        record['plugged'] = True
     records[vehicle_id] = record
     db.set_meta(KEY, records)
 
@@ -104,11 +118,13 @@ def status(db, vehicle, now):
         return dict(confirmed=False, source='power_mismatch', reason=record['rejected'], probing=False, **common)
     if record.get('plugged') is False:
         return dict(confirmed=False, source='disconnected', reason='The car is not plugged in.', probing=False, **common)
-    if record.get('seen_at') and now - datetime.fromisoformat(record['seen_at']) > timedelta(minutes=30):
+    connection_seen = record.get('plug_seen_at', record.get('seen_at'))
+    if connection_seen and now - datetime.fromisoformat(connection_seen) > timedelta(minutes=30):
         return dict(confirmed=False, source='stale', reason='Plug state has not been refreshed for 30 minutes.', probing=False, **common)
     positive = record.get('positive')
-    if positive and now - datetime.fromisoformat(positive['at']) <= timedelta(hours=24):
-        return dict(confirmed=True, source=positive['source'], reason='Home presence confirmed for this connected session.', probing=False, **common)
+    if positive and record.get('plugged') is True:
+        evidence = {'gps':'GPS', 'paired_power_test':'the charging power test', 'vehicle':'the vehicle'}.get(positive['source'], 'home evidence')
+        return dict(confirmed=True, source=positive['source'], reason=f'Home confirmed by {evidence} for this connected session.', confirmed_at=positive['at'], probing=False, **common)
     if active_plan(db, vehicle.id, now):
         can_probe = bool(vehicle.plugin_config.get('allow_home_probe') and vehicle.plugin_config.get('allow_charge_schedule')
                          and getattr(registry.get(vehicle.plugin, 'vehicle'), 'supports_charge_schedule', False))
