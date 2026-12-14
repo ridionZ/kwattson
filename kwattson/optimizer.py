@@ -46,7 +46,7 @@ from .dispatch import house_reserves, overnight_need, split_points
 from .ingest import select_intervals
 from .tariffs import plan_at
 
-VERSION = 'milp-dc-coupled-v1.17'
+VERSION = 'milp-dc-coupled-v1.18'
 EPS = 1e-6
 ECONOMIC_TOLERANCE_AUD = 1e-5
 
@@ -270,17 +270,27 @@ def _tiered(tiers, amount, used, export=False):
 
 
 # --------------------------------------------------------------- planner
-def free_charge_limits(settings, points, prices, baseline):
-    """Mark zero-price blocks covered even at full site import, including cloudy hours."""
+def free_top_up_flags(settings, points, prices, allowance=None):
+    """Zero-price windows covered even at full import, after measured allowance use."""
+    allowance = allowance or {}
     maximum_import = defaultdict(float)
     for point, price in zip(points, prices):
         tier = price['imports'][0]
         if tier['group']:
             maximum_import[tier['group']] += settings.site.grid_import_kw * point['hours']
+    covered = []
     for price in prices:
         tier = price['imports'][0]
-        price['free_top_up'] = price['buy'] == 0 and (
-            not tier['group'] or maximum_import[tier['group']] <= tier['limit'] + EPS)
+        remaining = max(0, tier.get('limit', math.inf) - allowance.get(tier['group'], 0))
+        covered.append(price['buy'] == 0 and (
+            not tier['group'] or maximum_import[tier['group']] <= remaining + EPS))
+    return covered
+
+
+def free_charge_limits(settings, points, prices):
+    """Keep the actual solution able to fill within the buffered free window."""
+    for price, covered in zip(prices, free_top_up_flags(settings, points, prices)):
+        price['free_top_up'] = covered
 
     # For a single DC hybrid, work backwards from each buffered cutoff. Only
     # defer charging if the remaining free slots can recover the energy.
@@ -290,15 +300,9 @@ def free_charge_limits(settings, points, prices, baseline):
     system = systems[0]
     battery = system.battery
     remaining = 0.0
-    short = None
-    for point, price, ordinary in reversed(list(zip(points, prices, baseline))):
+    for point, price in reversed(list(zip(points, prices))):
         if not price['free_top_up'] or not point['charge_allowed']:
             remaining = 0.0
-            short = None
-            continue
-        if short is None:
-            short = ordinary['soc'][system.id] < battery.capacity_kwh * (battery.max_soc_pct - 1) / 100
-        if not short:
             continue
         h = point['hours']
         pv = point['solar_by_system'].get(system.id, 0)
@@ -352,7 +356,7 @@ def plan(db: Database, settings: Settings, forecast_id: int, points: list[dict],
                 tier['limit'] = limit
 
     baseline = self_use(settings, points, prices, initial, allowance=used)
-    free_charge_limits(settings, points, prices, baseline)
+    free_charge_limits(settings, points, prices)
     final = [p['buy'] for p, pt in zip(prices, points) if pt['lead_minutes'] >= max(0, (points[-1]['lead_minutes'] - 24 * 60))]
     terminal_value = settings.forecast.terminal_value_factor * float(np.quantile(final, 0.2)) if final else 0.0
 

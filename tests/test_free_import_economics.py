@@ -167,6 +167,7 @@ def test_dc_free_window_charges_at_the_battery_limit_and_imports_the_house(db, s
 
 def test_solar_charging_does_not_authorise_paid_grid_import(db,settings):
     settings=setup(settings,capacity=40,charge=10.9,export=5)
+    settings.tariffs[0].periods[0].import_rate = .4
     # Plenty of PV, a partly empty battery and a binding export cap used to
     # produce an equivalent AC circulation and an unsafe ForceCharge command.
     source=points([(10,1),(10,1),(10,1)])
@@ -213,3 +214,41 @@ def test_free_window_keeps_charging_when_later_sun_would_be_too_late(db, setting
         assert row['action'] == 'force_charge'
         assert row['charge_kwh'] == pytest.approx(10.9, abs=.001)
         assert row['commands']['main']['power_kw'] <= 8
+
+
+def test_full_self_use_baseline_does_not_disable_free_charge_recovery(db, settings):
+    settings = setup(settings, capacity=42, charge=10.9)
+    source = points([(11, 1)] * 3 + [(4, 1)] * 3 + [(0, 2)] * 6)
+    result = run(db, settings, source, 14)
+    # Self-use fills from the same solar, but export-priority alone would leave
+    # much less stored. The controlling solution must meet the free cutoff too.
+    assert result['intervals'][2]['baseline_soc_pct'] == pytest.approx(100)
+    assert result['intervals'][2]['soc_pct'] >= 99
+    assert any(r['action'] == 'force_charge' for r in result['intervals'][:3])
+
+
+def test_short_free_window_charges_at_full_rate_without_inventing_a_full_battery(db, settings):
+    settings = setup(settings, capacity=42, charge=4)
+    source = points([(0, 1)] * 3 + [(0, 1)] * 2)
+    result = run(db, settings, source, 4)
+    assert all(r['charge_kwh'] == pytest.approx(4) for r in result['intervals'][:3])
+    assert result['intervals'][2]['soc_pct'] < 50
+
+
+def test_used_free_allowance_disables_guaranteed_top_up(settings):
+    from kwattson.tariffs import Allowance
+    settings = setup(settings)
+    settings.tariffs[0].allowances = [Allowance(kind='import', periods=['free'], kwh_per_day=50, rate_after=.4)]
+    source = points([(0, 1)] * 3)
+    prices = optimizer.price_points(settings, source)
+    group = prices[0]['imports'][0]['group']
+    assert optimizer.free_top_up_flags(settings, source, prices, {group:20}) == [True] * 3
+    assert optimizer.free_top_up_flags(settings, source, prices, {group:21}) == [False] * 3
+
+
+def test_limited_free_allowance_does_not_force_paid_top_up(db, settings):
+    from kwattson.tariffs import Allowance
+    settings = setup(settings, capacity=42, charge=10.9)
+    settings.tariffs[0].allowances = [Allowance(kind='import', periods=['free'], kwh_per_day=5, rate_after=.4)]
+    result = run(db, settings, points([(0, 0)] * 3), 0)
+    assert sum(r['import_kwh'] for r in result['intervals']) <= 5 + optimizer.EPS

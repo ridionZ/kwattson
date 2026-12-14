@@ -61,14 +61,23 @@ def check_current(db, settings, now):
             return False
         # Use the most recently solved trajectory at the reading time. A departed
         # trajectory warrants a new solve even if the adopted schedule is still current.
-        row = db.one('SELECT systems FROM decision_intervals WHERE decision_id=? AND julianday(ts)+hours/24<=julianday(?) ORDER BY ts DESC LIMIT 1',
+        row = db.one('SELECT ts,hours,systems FROM decision_intervals WHERE decision_id=? AND ts<=? ORDER BY ts DESC LIMIT 1',
                      (active['candidate_id'], live['ts']))
         if row:
             projection = decode(row['systems']).get(system.id, {})
             expected = projection.get('soc_pct')
-            if expected is not None and abs(live['soc'] - expected) * system.battery.capacity_kwh / 100 > max(
-                    settings.forecast.plan_change_kwh, system.battery.capacity_kwh * .08):
-                return False
+            if projection.get('soc_kwh') is not None:
+                eta = system.battery.round_trip_efficiency ** .5
+                change = eta * (projection.get('pv_bat', 0) + projection.get('grid_bat', 0)) - projection.get('dis', 0) / eta
+                elapsed = (datetime.fromisoformat(live['ts']) - datetime.fromisoformat(row['ts'])).total_seconds()
+                fraction = min(1, max(0, elapsed / (row['hours'] * 3600)))
+                expected = (projection['soc_kwh'] - (1 - fraction) * change) / system.battery.capacity_kwh * 100
+            if expected is not None:
+                shortfall = (expected - live['soc']) * system.battery.capacity_kwh / 100
+                limit = max(settings.forecast.plan_change_kwh, system.battery.capacity_kwh * .08)
+                free_now = plan_at(settings.tariffs, now).period_at(now.astimezone(settings.zone)).import_rate == 0
+                if abs(shortfall) > limit or (free_now and shortfall >= settings.forecast.plan_change_kwh):
+                    return False
     # A run of load misses should rebuild the near-term plan, not wait for the hourly solve.
     bias, demand_weather = forecast.recent_house_signal(db, settings, now)
     solved = db.one("SELECT json_extract(f.model, '$.house_bias_kw') AS bias, "
@@ -244,13 +253,19 @@ def economics(db, settings, previous, candidate, old_rows, new_rows, now):
     old, new = [optimizer.self_use(settings, points, prices, initial, programs=program, allowance=allowance)
                 for program in actions]
     gain = objective(old) - objective(new)
+    covered = optimizer.free_top_up_flags(settings, points, prices, allowance)
+    uncovered_increase = False
     # A routine saving threshold can otherwise leave the battery short even
-    # when the replacement stores materially more free energy at no extra cost.
+    # when the replacement recovers materially more energy before free power ends.
     for i, price in enumerate(prices):
+        uncovered_increase |= not covered[i] and new[i]['import_kwh'] > old[i]['import_kwh'] + optimizer.EPS
         if price['buy'] != 0 or (i + 1 < len(prices) and prices[i + 1]['buy'] == 0):
             continue
         extra = sum(new[i]['soc'].values()) - sum(old[i]['soc'].values())
-        if gain >= 0 and extra >= settings.forecast.plan_change_kwh:
+        # Giving up some feed-in credit is allowed to recover materially more
+        # stored energy before free power ends. This must not authorise extra
+        # imports in paid or allowance-constrained intervals before that cutoff.
+        if extra >= settings.forecast.plan_change_kwh and (gain >= 0 or (covered[i] and not uncovered_increase)):
             unsafe = True
     return gain, unsafe
 

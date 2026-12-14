@@ -226,10 +226,15 @@ the battery. Measured charge on a DC hybrid can equal PV plus the commanded grid
 up to the shared battery limit. For a free window fully covered by the remaining allowance,
 the planner budgets for the higher of planned demand and p90 household demand plus EV load.
 It divides remaining grid capacity across charging batteries. A merged free block uses the
-smallest of those limits. For one DC hybrid that self-use would leave short, each step must
+smallest of those limits. For one DC hybrid, each step must
 charge at the available rate or keep a finish within one percentage point of the target
 reachable before the buffered free cutoff. Paid and allowance-constrained
 steps use the planned grid top-up. Weather and actual demand can change after scheduling.
+Planner v1.18 applies this requirement to the actual optimised trajectory even when
+the separate self-use baseline would fill the battery. A full baseline does not establish
+that an export-priority schedule will fill it. This preference can sacrifice some daytime
+feed-in credit to protect charging before the free cutoff; it does not guarantee 100% when
+available time, power, weather or device behaviour make the target unreachable.
 The simulator and adoption replay use the hard floor for ordinary household discharge.
 Scheduled EV demand counts toward the export reserve. The planner avoids forced battery sales
 and feed-in priority while the car is forecast to charge. A charging report from the past
@@ -338,6 +343,14 @@ terminal energy value. The default minimum expected improvement is $0.50. A high
 reserve, missing coverage, a new day or policy change can require replacement independently.
 A replacement can also recover a missed free window if replay shows at least the configured
 energy threshold in extra storage at the end of the window without increasing modelled cost.
+For a window fully covered by the remaining free allowance, recovery may give up export
+credit even below the usual financial adoption threshold, provided it increases no imports
+in paid or allowance-constrained intervals before the cutoff. During a zero-price period,
+a verified shortfall of the configured energy threshold triggers a new solve, rather than
+waiting for the ordinary 8%-of-capacity deviation. Material recovery still requires the
+storage threshold, so small background changes do not repeatedly replace the schedule.
+Telemetry is compared with the trajectory interpolated at the device reading's timestamp,
+including the first charging interval, rather than waiting for a complete half-hour.
 These are estimates of device behaviour. The offline backtest also scores a simple schedule
 that charges during free windows and spreads energy above a 60% floor over premium export
 windows. The 60% floor applies only to this benchmark.

@@ -190,3 +190,52 @@ def test_free_energy_recovery_can_bypass_saving_threshold(db, settings):
     gain, protect = plans.economics(db, settings, candidate, candidate, old, rows, now)
     assert 0 <= gain < settings.forecast.plan_change_aud
     assert protect
+
+
+def test_free_energy_recovery_can_trade_export_credit_for_a_full_battery(db, settings):
+    from copy import deepcopy
+    from test_free_import_economics import setup, points, START
+    settings = setup(settings, capacity=42, charge=10.9)
+    settings.systems[0].controllable = True
+    source = points([(11, 1)] * 3 + [(4, 1)] * 3 + [(0, 2)] * 6)
+    result = optimizer.plan(db, settings, 0, source, {}, now=START, initial={'main':14}, overrides=[])
+    candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
+    candidate['summary'] = decode(candidate['summary'])
+    new = plans.intervals(db, result['id'])
+    old = deepcopy(new)
+    for row in old:
+        if row['buy_rate'] == 0:
+            row['systems']['main']['command'] = dict(mode='export_priority', power_kw=0)
+    gain, protect = plans.economics(db, settings, candidate, candidate, old, new, START)
+    assert gain < 0, 'The recovery gives up some daytime feed-in income'
+    assert protect, 'A material fully-free recovery is not blocked by the usual savings threshold'
+    # The same recovery must not bypass economics if those imports could cost money.
+    from kwattson.tariffs import Allowance
+    settings.tariffs[0].allowances = [Allowance(kind='import', periods=['free'], kwh_per_day=.1, rate_after=.4)]
+    gain, protect = plans.economics(db, settings, candidate, candidate, old, new, START)
+    assert gain < 0
+    assert not protect
+
+
+def test_free_window_shortfall_triggers_review_below_ordinary_eight_percent_limit(db, settings, monkeypatch):
+    from conftest import solarmax
+    from kwattson.ingest import store_system
+    from kwattson.plugins.base import SystemReading
+    settings = solarmax(settings)
+    settings.systems[0].controllable = True
+    now = NOW.replace(hour=11, minute=10)
+    result = optimizer.plan(db, settings, 0, sunny_points(now, peak_kw=0), {}, now=now,
+                            initial={'main':12}, overrides=[])
+    candidate = db.one('SELECT * FROM decisions WHERE id=?', (result['id'],))
+    candidate['summary'] = decode(candidate['summary'])
+    plans.consider(db, settings, None, candidate, now)
+    checked = now + timedelta(minutes=15)
+    # Halfway through the first charging interval, before any interval ends.
+    # At full rate, a quarter-hour adds charge_kw * .25 * efficiency kWh.
+    battery = settings.systems[0].battery
+    expected = (12 + battery.charge_kw * .25 * battery.round_trip_efficiency ** .5) / battery.capacity_kwh * 100
+    monkeypatch.setattr(forecast, 'recent_house_signal', lambda *_:(0, None))
+    for deficit, reviewed in [(.5, True), (1.5, False)]:
+        soc = expected - deficit / settings.battery_kwh() * 100
+        store_system(db, 'main', 'simulator', SystemReading(ts=checked, time_verified=True, soc=soc))
+        assert plans.check_current(db, settings, checked) is reviewed
