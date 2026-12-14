@@ -67,28 +67,29 @@ class OvernightNeed(NamedTuple):
     planned_ev_kwh: float
 
 
-def overnight_need(points: list[dict], settings: Settings) -> list[OvernightNeed | None]:
-    """Remaining net home and planned EV demand and uncertainty through the next local 06:00."""
-    need = [None] * len(points)
-    ac_limits = {s.id: s.ac_kw for s in settings.active_systems()}
-    future = None
-    next_start = None
-    for i in range(len(points) - 1, -1, -1):
-        p = points[i]
-        start = datetime.fromisoformat(p['ts'])
-        end = start + timedelta(hours=p['hours'])
-        local = end.astimezone(settings.zone)
-        if (local.hour, local.minute, local.second, local.microsecond) == (6, 0, 0, 0):
-            future = OvernightNeed(0.0, 0.0, 0.0)
-        elif end != next_start:
-            future = None
-        need[i] = future
-        if future is not None:
-            solar = sum(min(kwh, ac_limits[sid] * p['hours']) for sid, kwh in p['solar_by_system'].items() if sid in ac_limits)
-            ev = p.get('planned_ev_kwh', 0)
-            central = max(0.0, p['house_kwh'] + ev - solar)
-            upper = max(0.0, p['house_p90'] + ev - solar)
-            future = OvernightNeed(future.energy_kwh + central, future.uncertainty_kwh + 0.5 * max(0.0, upper - central),
-                                   future.planned_ev_kwh + ev)
-        next_start = start
-    return need
+def overnight_need(points, prices, settings: Settings) -> list[OvernightNeed | None]:
+    """Reserve future demand up to the first economical refill for each sale price."""
+    systems = settings.active_systems()
+    efficiency = min((s.battery.round_trip_efficiency for s in systems if s.battery), default=.9)
+    limits = {s.id: s.ac_kw for s in systems}
+    # Track a running total for each distinct export rate. A cheap slot clears
+    # that rate's total for all earlier sales. Count each slot's demand only once.
+    zero = OvernightNeed(0., 0., 0.)
+    future = dict.fromkeys((price['sell'] for price in prices), zero)
+    result = [None] * len(points)
+    for i in reversed(range(len(points))):
+        point, price = points[i], prices[i]
+        if i + 1 < len(points):
+            result[i] = future[price['sell']]
+        solar = sum(min(kwh, limits[sid] * point['hours'])
+                    for sid, kwh in point['solar_by_system'].items() if sid in limits)
+        ev = point.get('planned_ev_kwh', 0)
+        demand = max(0., point['house_kwh'] + ev - solar)
+        margin = .5 * max(0., point['house_p90'] + ev - solar - demand)
+        for sell, need in future.items():
+            if price['buy'] <= sell * efficiency + 1e-9:
+                future[sell] = zero
+            else:
+                future[sell] = OvernightNeed(need.energy_kwh + demand, need.uncertainty_kwh + margin,
+                                             need.planned_ev_kwh + ev)
+    return result

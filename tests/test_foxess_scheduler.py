@@ -68,6 +68,23 @@ def test_scheduler_waits_for_matching_enabled_group_without_rewriting(monkeypatc
         ]
 
 
+def test_free_window_charge_does_not_write_the_expected_soc_as_the_minimum():
+    """11:19 hold at a planned 81% must not become FoxESS minSocOnGrid 81."""
+    battery = BatterySpec(capacity_kwh=41.93, charge_kw=10.9, discharge_kw=9.9, reserve_pct=20, hard_floor_pct=10)
+    fox = FoxESSCloud(SimpleNamespace(timezone='Australia/Brisbane'), FoxConfig(serial='example'),
+                      SimpleNamespace(battery=battery, ac_kw=9.9))
+    start = utcnow().replace(second=0, microsecond=0)
+    charge = BatteryCommand('force_charge', start, start + timedelta(minutes=30), power_kw=1.5, target_soc=81)
+    group = fox._group(charge)
+    assert group['workMode'] == 'ForceCharge'
+    assert group['extraParam']['fdPwr'] == 1500
+    assert group['extraParam']['minSocOnGrid'] == 10
+    assert group['extraParam']['maxSoc'] == 81
+    held = fox._group(BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=81, target_soc=81))
+    assert held['workMode'] == 'SelfUse'
+    assert held['extraParam']['minSocOnGrid'] == 10
+
+
 @pytest.mark.parametrize('mode', ['force_charge', 'force_discharge'])
 @pytest.mark.parametrize('properties, expected_w', [
     ({'fdpwr': {'unit': 'W', 'range': {'max': 10500}}}, 10500),
@@ -104,7 +121,7 @@ def test_scheduler_caps_power_at_device_limit_without_changing_dc_rating(monkeyp
     assert result.verified
     assert sent['extraParam']['fdPwr'] == expected_w
     assert result.detail['scheduler_power_limit_w'] == expected_w
-    assert sent['extraParam']['minSocOnGrid'] == 15
+    assert sent['extraParam']['minSocOnGrid'] == battery.inverter_floor_pct()
     assert battery.charge_kw == 13
     assert calls[0] == ('/op/v2/device/scheduler/get', False)
 
@@ -289,7 +306,7 @@ def test_daily_schedule_waits_beyond_five_stale_reads_without_rewriting(monkeypa
 def test_default_self_use_must_confirm_owner_limits_before_omitting_filler(monkeypatch):
     fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
                      SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15), ac_kw=5))
-    minimum = 10
+    minimum = 18  # inverter was left above the hard floor; scheduling must put the floor back
     writes = []
     async def request(path, payload, write=False):
         nonlocal minimum
@@ -303,23 +320,25 @@ def test_default_self_use_must_confirm_owner_limits_before_omitting_filler(monke
         return {'result': {'value': {'WorkMode': 'SelfUse', 'MaxSoc': '100', 'MinSocOnGrid': str(minimum)}[payload['key']]}}
     monkeypatch.setattr(fox, '_request', request)
     default = asyncio.run(READ_DEFAULT(fox, 'example', configure=True))
-    assert writes == ['15'] and default['extraParam']['minSocOnGrid'] == 15
+    assert writes == ['10'] and default['extraParam']['minSocOnGrid'] == 10
     start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     commands = [BatteryCommand('self_use', start, start + timedelta(hours=11)),
                 BatteryCommand('force_charge', start + timedelta(hours=11), start + timedelta(hours=14), 4, 100),
                 BatteryCommand('self_use', start + timedelta(hours=14), start + timedelta(hours=18)),
                 BatteryCommand('force_discharge', start + timedelta(hours=18), start + timedelta(hours=21), 4, 40),
                 BatteryCommand('self_use', start + timedelta(hours=21), start + timedelta(hours=24))]
-    groups, _ = fox._schedule_groups(commands, {'maxGroupCount': 2}, default)
-    assert [g['workMode'] for g in groups] == ['ForceCharge', 'ForceDischarge']
-    # A raised-reserve hold is not ordinary self-use and cannot be discarded.
+    groups, _ = fox._schedule_groups(commands, {'maxGroupCount': 4}, default)
+    assert [g['workMode'] for g in groups] == ['ForceCharge', 'ForceDischarge', 'SelfUse']
+    assert groups[-1]['extraParam']['minSocOnGrid'] == 10
+    assert groups[-1]['extraParam']['fdSoc'] == 10
+    # A hold target is the planner's expected SoC. It must not be written as the inverter minimum.
     groups, _ = fox._schedule_groups([BatteryCommand('hold', start, start + timedelta(hours=1), min_soc=80)], {'maxGroupCount': 2}, default)
-    assert groups[0]['extraParam']['minSocOnGrid'] == 80
+    assert all(g['extraParam']['minSocOnGrid'] == 10 for g in groups)
 
 
 def test_unconfirmed_default_limit_keeps_explicit_coverage(monkeypatch):
     fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
-                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15), ac_kw=5))
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15, hard_floor_pct=15), ac_kw=5))
     async def request(path, payload, write=False):
         if write:return {'errno': 0}  # Acknowledged but not yet changed.
         if path.endswith('/soc/get'):return {'result': {'minSocOnGrid': 10, 'maxSoc': 100}}
@@ -355,7 +374,7 @@ def test_compact_program_replaces_effective_groups_and_all_default_disables_sche
     from copy import deepcopy
     from unittest.mock import AsyncMock
     fox = FoxESSCloud(SimpleNamespace(timezone='UTC'), FoxConfig(serial='example'),
-                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5), ac_kw=5))
+                     SimpleNamespace(battery=BatterySpec(capacity_kwh=40, charge_kw=5, discharge_kw=5, reserve_pct=15, hard_floor_pct=15), ac_kw=5))
     default = {'workMode': 'SelfUse', 'extraParam': {'minSocOnGrid': 15, 'maxSoc': 100}}
     monkeypatch.setattr(fox, '_default_group', AsyncMock(return_value=default))
     start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)

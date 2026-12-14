@@ -204,7 +204,7 @@ class FoxESSCloud(SystemPlugin):
         for path, source, target, minimum, maximum in (
             ('/op/v1/device/detail', 'capacity', 'ac_kw', 0.001, 100),
             ('/op/v1/device/detail', 'batteryDesignCapacity', 'capacity_kwh', 0.5, 500),
-            ('/op/v0/device/battery/soc/get', 'minSocOnGrid', 'reserve_pct', 0, 90),
+            ('/op/v0/device/battery/soc/get', 'minSocOnGrid', 'hard_floor_pct', 0, 90),
             ('/op/v0/device/battery/soc/get', 'minSoc', 'min_soc_pct', 0, 90),
         ):
             try:
@@ -237,15 +237,16 @@ class FoxESSCloud(SystemPlugin):
             raise PluginError('A FoxESS time group cannot cross midnight')
         if end.hour == 0 and end.minute == 0:
             end = end - timedelta(minutes=1)
-        reserve = math.ceil(self.system.battery.reserve_pct)
-        extra = {'minSocOnGrid': reserve, 'fdSoc': reserve, 'fdPwr': 0, 'maxSoc': math.floor(self.system.battery.max_soc_pct)}
-        if command.mode == 'hold':
-            extra['minSocOnGrid'] = max(reserve, min(100, math.ceil(command.min_soc or reserve)))
-        elif command.mode == 'force_charge':
+        # minSocOnGrid is the hard floor only. Writing the SoC the plan expects
+        # (a hold target or an end-of-export level) makes later self-use stop there
+        # and the house imports. Force-discharge fdSoc is the temporary export cutoff.
+        floor = math.ceil(self.system.battery.inverter_floor_pct())
+        extra = {'minSocOnGrid': floor, 'fdSoc': floor, 'fdPwr': 0, 'maxSoc': math.floor(self.system.battery.max_soc_pct)}
+        if command.mode == 'force_charge':
             extra['maxSoc'] = min(math.floor(self.system.battery.max_soc_pct), math.ceil(command.target_soc or 100))
             extra['fdPwr'] = round(min(command.power_kw, self.system.battery.charge_kw) * 1000)
         elif command.mode == 'force_discharge':
-            extra['fdSoc'] = max(reserve, math.ceil(command.target_soc or reserve))
+            extra['fdSoc'] = max(floor, math.ceil(command.target_soc if command.target_soc is not None else floor))
             extra['fdPwr'] = round(min(command.power_kw, self.system.battery.discharge_kw) * 1000)
         if power_limit_w is not None:
             extra['fdPwr'] = min(extra['fdPwr'], power_limit_w)
@@ -362,7 +363,7 @@ class FoxESSCloud(SystemPlugin):
             # Only adjust the default when it is already SelfUse. These are the
             # same owner-commissioned reserve/ceiling otherwise repeated in filler
             # groups. Read back each setting before relying on an unscheduled gap.
-            for key, value, desired in (('MinSocOnGrid', minimum, math.ceil(self.system.battery.reserve_pct)),
+            for key, value, desired in (('MinSocOnGrid', minimum, math.ceil(self.system.battery.inverter_floor_pct())),
                                         ('MaxSoc', maximum, math.floor(self.system.battery.max_soc_pct))):
                 if value == desired:
                     continue
@@ -388,6 +389,10 @@ class FoxESSCloud(SystemPlugin):
         day = commands[0].start.astimezone(zone).date()
         previous = None
         groups = []
+        # A force-discharge cutoff above the hard floor must be followed by an
+        # explicit self-use group, or the inverter can keep that cutoff as its minimum.
+        needs_reset = False
+        floor = math.ceil(self.system.battery.inverter_floor_pct())
         for command in commands:
             if command.end <= command.start or command.start.astimezone(zone).date() != day:
                 raise PluginError('FoxESS daily schedule must stay within one local day')
@@ -400,13 +405,18 @@ class FoxESSCloud(SystemPlugin):
             group = self._group(command, limit)
             group.pop('enable')  # v3 schedules have no per-group enable field.
             _validate_group(group, metadata.get('properties') or {})
-            if not (default and _same_group(group, {**default, **{k: group[k] for k in ('startHour', 'startMinute', 'endHour', 'endMinute')}})):
-                # Ordinary self-use is provided by the verified inverter default.
-                # Raised-reserve holds and other exceptional modes remain explicit.
+            matches_default = default and _same_group(group, {**default, **{k: group[k] for k in ('startHour', 'startMinute', 'endHour', 'endMinute')}})
+            if matches_default and not needs_reset:
+                needs_reset = False
+            else:
+                # Ordinary self-use is provided by the verified inverter default,
+                # except the group that puts the hard floor back after an export cutoff.
                 if groups and _adjacent_group(groups[-1], group):
                     groups[-1].update(endHour=group['endHour'], endMinute=group['endMinute'])
                 else:
                     groups.append(group)
+                extra = group['extraParam']
+                needs_reset = extra.get('fdSoc') != floor or extra.get('minSocOnGrid') != floor
             previous = command.end
         if len(groups) > maximum:
             raise PluginError('FoxESS cannot hold this daily schedule; use short commands instead')

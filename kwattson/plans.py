@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timedelta
 
-from . import optimizer, schedules
+from . import forecast, optimizer, schedules
 from .config import Settings, stamp
 from .db import decode, encode
 from .tariffs import plan_at
@@ -69,6 +69,16 @@ def check_current(db, settings, now):
             if expected is not None and abs(live['soc'] - expected) * system.battery.capacity_kwh / 100 > max(
                     settings.forecast.plan_change_kwh, system.battery.capacity_kwh * .08):
                 return False
+    # A run of load misses should rebuild the near-term plan, not wait for the hourly solve.
+    bias = forecast.recent_house_bias_kw(db, settings, now)
+    if abs(bias) >= 0.75:
+        decision = db.one('SELECT forecast_id FROM decisions WHERE id=?', (active.get('decision_id'),))
+        stored = None
+        if decision:
+            row = db.one('SELECT model FROM forecasts WHERE id=?', (decision['forecast_id'],))
+            stored = decode(row['model']).get('house_bias_kw') if row else None
+        if stored is None or abs(float(stored) - bias) >= 0.75:
+            return False
     # Do not overwrite a concurrent invalidation or a newly adopted decision.
     with db.connect() as c:
         result = c.execute("UPDATE meta SET value=? WHERE key='active_plan' AND value=?",

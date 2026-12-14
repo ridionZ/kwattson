@@ -6,16 +6,31 @@ from .plugins.base import BatteryCommand
 
 
 def bounded_action(row, system_id):
-    """Automatic grid-charge power cannot exceed the interval's net import budget."""
+    """Share the paid import budget across all charging systems."""
     systems = row.get('systems') or {}
-    action = (systems.get(system_id) or {}).get('command') or {'mode': 'self_use', 'power_kw': 0}
+    idle = {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
+    action = (systems.get(system_id) or {}).get('command') or idle
     if action['mode'] != 'force_charge':
         return action
-    budget = max(0, row.get('import_kwh') or 0) / row['hours']
-    total = sum(max(0, (data.get('command') or {}).get('power_kw') or 0) for data in systems.values()
-                if (data.get('command') or {}).get('mode') == 'force_charge')
-    power = (action.get('power_kw') or 0) * min(1, budget / total) if total > 0 else 0
-    return {**action, 'power_kw': power} if power > .1 else {'mode': 'self_use', 'power_kw': 0, 'target_soc': None}
+
+    hours = row.get('hours') or 0
+    imported = row.get('import_kwh') or 0
+    if hours <= 0 or imported <= .1 * hours:
+        return idle
+    requested = action.get('power_kw') or 0
+    if requested <= .1:
+        # The house imports while the battery takes solar alone.
+        return {**action, 'power_kw': 0.}
+    if row.get('buy_rate') == 0:
+        return action
+
+    commands = (data.get('command') or {} for data in systems.values())
+    total = sum(max(0, cmd.get('power_kw') or 0) for cmd in commands if cmd.get('mode') == 'force_charge')
+    budget = imported / hours
+    if total <= budget:
+        return action
+    share = budget * requested / total
+    return {**action, 'power_kw': share} if share > .1 else idle
 
 
 def build(settings, system, rows, now, live_soc=None, *, merge=True):
@@ -47,9 +62,17 @@ def build(settings, system, rows, now, live_soc=None, *, merge=True):
             if command.mode == 'force_discharge':
                 floor = max(previous.min_soc or 0, command.min_soc or 0, system.battery.reserve_pct)
                 target = max(target or floor, floor)
+                minimum = max(previous.min_soc or 0, command.min_soc or 0) or None
+            elif command.mode == 'hold':
+                # End-of-interval targets rise while PV charges. That higher
+                # number is not a discharge floor for the whole block: using it
+                # told the inverter to hold 81% while the battery was still near empty.
+                minimum = previous.min_soc
+            else:
+                minimum = max(previous.min_soc or 0, command.min_soc or 0) or None
             commands[-1] = BatteryCommand(command.mode, previous.start, stop,
                                           max(previous.power_kw, command.power_kw), target,
-                                          max(previous.min_soc or 0, command.min_soc or 0) or None, previous.reason)
+                                          minimum, previous.reason)
         else:
             commands.append(command)
         last_price = price
